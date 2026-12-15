@@ -1,0 +1,89 @@
+# EngageCLIP-Concept
+
+Kết hợp **Nhánh Visual của EngageCLIP** (`CLIP ViT-B/32 + CTA/IIA + VPLM + MIT`) với **Khối Khái niệm Hai Nhánh Tách bạch (Tầng 1)** và **Bộ Tổng hợp Thời gian Bảo toàn Giải thích MoTIF (Tầng 2)** trên bộ dữ liệu **EngageNet** (EmotiW 2023).
+
+![Sơ đồ kiến trúc EngageCLIP-Concept](docs/engageclip_concept_block_archify.png)
+
+## 1. Động lực thiết kế
+
+1. **Giữ nguyên trục đối chiếu 1-v-1 với EngageCLIP baseline:** Giữ nguyên toàn bộ nhánh thị giác của EngageCLIP (`20 khung 224×224`, `CTA/IIA`, `VPLM 20 LFP + 10 GVP`, `MIT`), chỉ gom chuỗi đầu ra thành **$T = 5$ cửa sổ thời gian** (mỗi cửa sổ 4 khung = 2 giây) và thay khối `VTPLM + 4 class prompt` bằng khối khái niệm giải thích nội tại.
+2. **Tầng 1 — Hai nhánh khái niệm tách bạch (`class-agnostic`):**
+   - **Nhánh 1A (`Text` — OA-CBM + MoTIF + TraCE + Micro-AU CLIP):** Dùng bộ từ điển sạch [concepts_v2_structured.json](configs/concepts_v2_structured.json) (độ dài ≤ 30 ký tự, không chứa tên 4 lớp hay thuật ngữ y khoa). Chạy lọc **MPNet + CLIP** khử trùng nghĩa, lọc **Activation + Submodular** trên tập Train, học bằng **Cosine Cubed Loss**.
+   - **Nhánh 1B (`Hình học / Động học` — TraCE + đầu vào RATE-Net):** Trích 92 điểm mốc 3 vùng ROI (Mắt 32, Miệng 40, Chân mày 20) bằng MediaPipe FaceLandmarker, kèm hướng đầu `(yaw, pitch, roll)`, độ mở mắt `EAR`, độ mở miệng `MAR` và cờ mất mặt `r_miss`. Tách riêng 2 bộ cụm **FINCH** trên tập Train: `1B-Static` (trị lỗi mặt tĩnh nhắm mắt `Not → Highly`) và `1B-Dynamic` (bắt ngáp, gật gù, bồn chồn), gán nhãn mềm tần suất L1 và học bằng **Soft-BCE**.
+   - Cộng thêm ràng buộc trực giao theo hàng `L_ortho` (TraCE) giữa hai ma trận chiếu `W_text` và `W_geo`.
+3. **Tầng 2 — Thời gian bảo toàn giải thích (`MoTIF`):** Dùng `Diagonal Temporal Attention` (chú ý độc lập từng cột khái niệm, không trộn chéo) → `Per-Concept Affine + Softplus` → `Sparse Linear (L1)` → `LSE Pooling` theo nhiệt độ `τ` để chống bẫy quay đầu thoáng qua 1–2 giây và xuất giải thích 2 chiều (`khái niệm nào` + `giây thứ mấy`).
+
+---
+
+## 2. Phương án 1 (mặc định) vs Phương án 2 (mở rộng thân trên)
+
+- **Phương án 1 (mặc định — chạy ngay trên bộ `224×224` MTCNN sẵn có):** Khóa `object_context` về nhóm `near_face` (`glasses`, `headphones`, `hand on chin`, `hand covering face`, `hand near mouth`) cộng toàn bộ các cặp và hành vi vùng mặt (`face`). Bảo đảm so sánh sòng phẳng dữ liệu đầu vào 1-v-1 với EngageCLIP gốc.
+- **Phương án 2 (mở rộng — tùy chọn truyền `--ctx-faces-root`):** Chạy `scripts/prepare_upper_body_crops.py` để trích khung hình mở rộng `1,8×` quanh vùng mặt từ video gốc, tự động kích hoạt thêm nhóm `upper_body` (`phone`, `notebook`, `open book`, `pen`, `head: resting on desk`, ...).
+
+---
+
+## 3. Cấu trúc thư mục
+
+```text
+engageclip-concept/
+├── configs/
+│   └── concepts_v2_structured.json      # Từ điển Text Concept v2 (52 cụm sạch, ≤ 23 ký tự)
+├── docs/
+│   ├── engageclip_concept_block_archify.png
+│   └── engageclip_concept_block_archify.svg
+├── scripts/
+│   ├── finch.py                         # Gom cụm phân cấp FINCH + Medoid + gán mềm L1
+│   ├── engageclip_visual.py             # Nhánh Visual EngageCLIP (20 khung → 5 cửa sổ × 512)
+│   ├── extract_offline_concepts.py      # Trích & lọc nhãn mềm 1A (CLIP/MPNet) + 1B (FaceLandmarker/FINCH) chỉ trên Train
+│   ├── engageclip_concept_model.py      # Tầng 1 (W_text, W_geo, L_ortho) + Tầng 2 (MoTIF Diagonal Attn + LSE)
+│   ├── train_engageclip_concept.py      # Huấn luyện 2 giai đoạn + đo 6 chỉ số + xuất prediction/giải thích 2D
+│   ├── sanity_check_tier1.py            # Kiểm chứng nhanh Tầng 1 (Text vs Geo vs Combined) trên Mac/CPU
+│   └── prepare_upper_body_crops.py      # Hỗ trợ Phương án 2 (trích crop thân trên 1,8x từ video gốc)
+├── requirements.txt
+└── README.md
+```
+
+---
+
+## 4. Hướng dẫn chạy
+
+### Cài đặt thư viện
+```bash
+pip install -r requirements.txt
+```
+
+### Bước 1: Tạo cache khái niệm ngoại tuyến (chỉ fit lọc và FINCH trên Train)
+```bash
+python scripts/extract_offline_concepts.py \
+  --faces-root /path/to/engageclip_faces \
+  --concepts-json configs/concepts_v2_structured.json \
+  --protocol official \
+  --out-dir ./cache
+```
+*(Với CV5: chạy `--protocol cv5 --fold 0..4 --geom-cache ./cache/geom_raw_cache.pt` để dùng chung bước trích MediaPipe giữa các fold. Nếu chạy Phương án 2, truyền thêm `--ctx-faces-root /path/to/upper_body_crops`.)*
+
+### Bước 2: Kiểm chứng nhanh Tầng 1 (tùy chọn, chạy vài phút trên CPU/Mac)
+```bash
+python scripts/sanity_check_tier1.py \
+  --concepts-cache ./cache/official/offline_concepts.pt \
+  --out-json ./cache/official/tier1_probe.json
+```
+
+### Bước 3: Huấn luyện 2 giai đoạn (`Stage 1` Bottleneck → `Stage 2` MoTIF)
+```bash
+python scripts/train_engageclip_concept.py \
+  --faces-root /path/to/engageclip_faces \
+  --concepts-cache ./cache \
+  --out-dir ./runs_official_rgb \
+  --protocol official --seeds 42 123 2024 \
+  --mode rgb --vit-mode frozen \
+  --stage1-epochs 12 --stage2-epochs 30 \
+  --batch-size 8 --grad-accum 4 --amp --resume
+```
+
+Chuyển `--mode` để chạy đầy đủ bộ ablation:
+- `rgb`: Suy luận thuần RGB qua `(W_text, W_geo)` — so sánh 1-v-1 với EngageCLIP gốc.
+- `hybrid`: Giữ nhánh Text từ RGB, dùng trực tiếp đặc trưng hình học FaceLandmarker/FINCH ở Test để kiểm tra trần hiệu năng.
+- `text_only` / `geo_only`: Đánh giá đóng góp từng nhánh riêng biệt.
+
+Đầu ra mỗi lượt chạy gồm: `metrics.json`, `val_predictions.csv`, `test_predictions.csv`, `test_explanations_2d.json` (Top-5 khái niệm + trọng số cửa sổ `π_t`), `summary_per_run.csv` và `summary_mean_std.csv`.

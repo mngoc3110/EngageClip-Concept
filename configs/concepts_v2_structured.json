@@ -1,0 +1,123 @@
+{
+  "version": "2.0",
+  "purpose": "Clean class-agnostic visual concept candidates for EngageNet (Tier 1A: Text Concept Block)",
+  "design_rules": {
+    "max_chars": 30,
+    "lowercase_only": true,
+    "no_compound_and": true,
+    "class_agnostic": true,
+    "no_medical_jargon": true,
+    "format": "<region>: <state> for face/head action-states; short noun phrases with scope (near_face | upper_body) for object_context"
+  },
+  "object_context": [
+    {"phrase": "glasses", "scope": "near_face"},
+    {"phrase": "headphones", "scope": "near_face"},
+    {"phrase": "hand on chin", "scope": "near_face"},
+    {"phrase": "hand covering face", "scope": "near_face"},
+    {"phrase": "hand near mouth", "scope": "near_face"},
+    {"phrase": "phone", "scope": "upper_body"},
+    {"phrase": "holding phone", "scope": "upper_body"},
+    {"phrase": "notebook", "scope": "upper_body"},
+    {"phrase": "open book", "scope": "upper_body"},
+    {"phrase": "pen", "scope": "upper_body"},
+    {"phrase": "cup", "scope": "upper_body"},
+    {"phrase": "bottle", "scope": "upper_body"},
+    {"phrase": "empty chair", "scope": "upper_body"},
+    {"phrase": "another person", "scope": "upper_body"}
+  ],
+  "action_state_pairs": [
+    {
+      "id": "pair_gaze_screen_down",
+      "region": "eyes",
+      "positive": "eyes: looking at screen",
+      "negative": "eyes: looking down"
+    },
+    {
+      "id": "pair_gaze_screen_side",
+      "region": "eyes",
+      "positive": "eyes: looking at screen",
+      "negative": "eyes: looking sideways"
+    },
+    {
+      "id": "pair_gaze_screen_up",
+      "region": "eyes",
+      "positive": "eyes: looking at screen",
+      "negative": "eyes: looking up"
+    },
+    {
+      "id": "pair_eyelids_open_closed",
+      "region": "eyelids",
+      "positive": "eyelids: open",
+      "negative": "eyelids: closed"
+    },
+    {
+      "id": "pair_eyelids_open_drooping",
+      "region": "eyelids",
+      "positive": "eyelids: wide open",
+      "negative": "eyelids: drooping"
+    },
+    {
+      "id": "pair_head_front_down",
+      "region": "head",
+      "positive": "head: facing front",
+      "negative": "head: tilted down"
+    },
+    {
+      "id": "pair_head_front_away",
+      "region": "head",
+      "positive": "head: facing front",
+      "negative": "head: turned away"
+    },
+    {
+      "id": "pair_head_upright_leaning",
+      "region": "head",
+      "positive": "head: upright",
+      "negative": "head: leaning on hand"
+    },
+    {
+      "id": "pair_posture_still_restless",
+      "region": "body",
+      "positive": "posture: upright still",
+      "negative": "posture: leaning back",
+      "scope": "upper_body"
+    },
+    {
+      "id": "pair_mouth_closed_yawn",
+      "region": "mouth",
+      "positive": "mouth: closed",
+      "negative": "mouth: yawning"
+    },
+    {
+      "id": "pair_brows_neutral_furrow",
+      "region": "brows",
+      "positive": "brows: relaxed",
+      "negative": "brows: furrowed"
+    },
+    {
+      "id": "pair_brows_neutral_raised",
+      "region": "brows",
+      "positive": "brows: relaxed",
+      "negative": "brows: raised"
+    }
+  ],
+  "action_state_single": [
+    {"phrase": "eyes: squinting", "scope": "face"},
+    {"phrase": "eyes: blinking slowly", "scope": "face"},
+    {"phrase": "head: turned left", "scope": "face"},
+    {"phrase": "head: turned right", "scope": "face"},
+    {"phrase": "head: tilted sideways", "scope": "face"},
+    {"phrase": "head: nodding", "scope": "face"},
+    {"phrase": "head: shaking", "scope": "face"},
+    {"phrase": "head: resting on desk", "scope": "upper_body"},
+    {"phrase": "mouth: smiling", "scope": "face"},
+    {"phrase": "mouth: talking", "scope": "face"},
+    {"phrase": "mouth: slightly open", "scope": "face"},
+    {"phrase": "mouth: pressed lips", "scope": "face"},
+    {"phrase": "brows: lowered", "scope": "face"},
+    {"phrase": "brows: asymmetric", "scope": "face"},
+    {"phrase": "hand: writing notes", "scope": "upper_body"},
+    {"phrase": "hand: rubbing eyes", "scope": "near_face"},
+    {"phrase": "hand: touching hair", "scope": "near_face"},
+    {"phrase": "body: leaning forward", "scope": "upper_body"}
+  ]
+}
