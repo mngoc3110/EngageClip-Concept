@@ -29,7 +29,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from sklearn.metrics import accuracy_score, cohen_kappa_score, confusion_matrix, f1_score, recall_score
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, TensorDataset
 import torchvision.transforms.v2 as T
 from tqdm.auto import tqdm as _tqdm_auto
 
@@ -288,6 +288,146 @@ def _fit_stage1_scale_stats(
         model.bottleneck.set_geo_stats(gall.mean(dim=(0, 1)), gall.std(dim=(0, 1), unbiased=False))
 
 
+def _append_eval_details(
+    model: EngageCLIPConceptModel,
+    out: dict[str, Any],
+    logits_np: np.ndarray,
+    labels_np: np.ndarray,
+    clip_ids: list[str],
+    subjects: list[str],
+    device: torch.device,
+    concept_names: list[str] | None,
+    rows_pred: list[dict[str, Any]],
+    explanations: list[dict[str, Any]],
+) -> None:
+    probs = torch.softmax(torch.from_numpy(logits_np), dim=-1).numpy()
+    preds = probs.argmax(axis=1)
+    pred_t = torch.from_numpy(preds).to(device)
+    exp = model.motif_head.explain(out["z"], out["pi_t"], pred_t)
+    g_attr = exp["global_attr"].cpu().numpy()
+    pi_sel = exp["pi_t_sel"].cpu().numpy()
+
+    for i in range(len(preds)):
+        cid = str(clip_ids[i])
+        subj = str(subjects[i])
+        p = probs[i]
+        exp_score = float((p * np.arange(4, dtype=np.float64)).sum())
+        rows_pred.append(
+            {
+                "clip_id": cid,
+                "subject": subj,
+                "y_true": int(labels_np[i]),
+                "y_pred": int(preds[i]),
+                "correct": int(preds[i] == labels_np[i]),
+                "confidence": round(float(p.max()), 6),
+                "expected_score": round(exp_score, 6),
+                "p_0": round(float(p[0]), 6),
+                "p_1": round(float(p[1]), 6),
+                "p_2": round(float(p[2]), 6),
+                "p_3": round(float(p[3]), 6),
+            }
+        )
+        if concept_names is not None:
+            top_idx = np.argsort(-np.abs(g_attr[i]))[:5]
+            explanations.append(
+                {
+                    "clip_id": cid,
+                    "subject": subj,
+                    "y_true": int(labels_np[i]),
+                    "y_pred": int(preds[i]),
+                    "pi_t": [round(float(x), 4) for x in pi_sel[i]],
+                    "top5_concepts": [
+                        {"concept": concept_names[int(j)], "attr": round(float(g_attr[i, int(j)]), 4)}
+                        for j in top_idx
+                    ],
+                }
+            )
+
+
+@torch.no_grad()
+def _extract_stage2_concept_cache(
+    model: EngageCLIPConceptModel,
+    loader: DataLoader,
+    device: torch.device,
+    use_amp: bool,
+    desc: str,
+) -> dict[str, Any]:
+    """Run frozen Visual + Tier-1 Bottleneck once to cache `(N, T_win, C)` concept tensors for fast Stage-2."""
+    model.eval()
+    c_seqs: list[torch.Tensor] = []
+    labels_list: list[torch.Tensor] = []
+    clip_ids: list[str] = []
+    subjects: list[str] = []
+
+    for batch in tqdm(loader, desc=desc, leave=False):
+        frames = batch["frames"].to(device, non_blocking=True)
+        c_geo = batch["c_geo"].to(device, non_blocking=True)
+        with torch.amp.autocast("cuda", enabled=use_amp and device.type == "cuda"):
+            x_vis = model.visual_branch.encode_video_windows(frames, num_windows=model.cfg.visual.num_windows)
+            bn_out = model.bottleneck(x_vis)
+            c_seq = model._assemble_concept_sequence(bn_out, geo_direct=c_geo)
+        c_seqs.append(c_seq.detach().float().cpu())
+        labels_list.append(batch["label"].long().cpu())
+        clip_ids.extend(str(x) for x in batch["clip_id"])
+        subjects.extend(str(x) for x in batch["subject"])
+
+    return {
+        "c_seq": torch.cat(c_seqs, dim=0),
+        "labels": torch.cat(labels_list, dim=0),
+        "clip_ids": clip_ids,
+        "subjects": subjects,
+    }
+
+
+@torch.no_grad()
+def _evaluate_stage2_cached(
+    model: EngageCLIPConceptModel,
+    cache: dict[str, Any],
+    device: torch.device,
+    concept_names: list[str] | None = None,
+    collect_details: bool = False,
+    batch_size: int = 256,
+) -> tuple[dict[str, Any], pd.DataFrame | None, list[dict[str, Any]] | None]:
+    model.eval()
+    c_seq_all: torch.Tensor = cache["c_seq"]
+    labels_all: torch.Tensor = cache["labels"]
+    clip_ids: list[str] = cache["clip_ids"]
+    subjects: list[str] = cache["subjects"]
+
+    logits_all: list[np.ndarray] = []
+    targets_all: list[np.ndarray] = []
+    rows_pred: list[dict[str, Any]] = []
+    explanations: list[dict[str, Any]] = []
+
+    n = len(c_seq_all)
+    for start in range(0, n, batch_size):
+        end = min(start + batch_size, n)
+        c_b = c_seq_all[start:end].to(device)
+        y_b = labels_all[start:end].numpy()
+        out = model.motif_head(c_b)
+        logits_np = out["logits"].detach().float().cpu().numpy()
+        logits_all.append(logits_np)
+        targets_all.append(y_b)
+
+        if collect_details:
+            _append_eval_details(
+                model=model,
+                out=out,
+                logits_np=logits_np,
+                labels_np=y_b,
+                clip_ids=clip_ids[start:end],
+                subjects=subjects[start:end],
+                device=device,
+                concept_names=concept_names,
+                rows_pred=rows_pred,
+                explanations=explanations,
+            )
+
+    metrics = compute_all_metrics(np.concatenate(logits_all, axis=0), np.concatenate(targets_all, axis=0))
+    df_pred = pd.DataFrame(rows_pred) if collect_details else None
+    return metrics, df_pred, (explanations if collect_details else None)
+
+
 @torch.no_grad()
 def evaluate_stage2(
     model: EngageCLIPConceptModel,
@@ -314,48 +454,18 @@ def evaluate_stage2(
         targets_all.append(labels)
 
         if collect_details:
-            probs = torch.softmax(torch.from_numpy(logits_np), dim=-1).numpy()
-            preds = probs.argmax(axis=1)
-            pred_t = torch.from_numpy(preds).to(device)
-            exp = model.motif_head.explain(out["z"], out["pi_t"], pred_t)
-            g_attr = exp["global_attr"].cpu().numpy()
-            pi_sel = exp["pi_t_sel"].cpu().numpy()
-
-            for i in range(len(preds)):
-                cid = str(batch["clip_id"][i])
-                subj = str(batch["subject"][i])
-                p = probs[i]
-                exp_score = float((p * np.arange(4, dtype=np.float64)).sum())
-                rows_pred.append(
-                    {
-                        "clip_id": cid,
-                        "subject": subj,
-                        "y_true": int(labels[i]),
-                        "y_pred": int(preds[i]),
-                        "correct": int(preds[i] == labels[i]),
-                        "confidence": round(float(p.max()), 6),
-                        "expected_score": round(exp_score, 6),
-                        "p_0": round(float(p[0]), 6),
-                        "p_1": round(float(p[1]), 6),
-                        "p_2": round(float(p[2]), 6),
-                        "p_3": round(float(p[3]), 6),
-                    }
-                )
-                if concept_names is not None:
-                    top_idx = np.argsort(-np.abs(g_attr[i]))[:5]
-                    explanations.append(
-                        {
-                            "clip_id": cid,
-                            "subject": subj,
-                            "y_true": int(labels[i]),
-                            "y_pred": int(preds[i]),
-                            "pi_t": [round(float(x), 4) for x in pi_sel[i]],
-                            "top5_concepts": [
-                                {"concept": concept_names[int(j)], "attr": round(float(g_attr[i, int(j)]), 4)}
-                                for j in top_idx
-                            ],
-                        }
-                    )
+            _append_eval_details(
+                model=model,
+                out=out,
+                logits_np=logits_np,
+                labels_np=labels,
+                clip_ids=[str(x) for x in batch["clip_id"]],
+                subjects=[str(x) for x in batch["subject"]],
+                device=device,
+                concept_names=concept_names,
+                rows_pred=rows_pred,
+                explanations=explanations,
+            )
 
     logits_np = np.concatenate(logits_all, axis=0)
     targets_np = np.concatenate(targets_all, axis=0)
@@ -518,60 +628,111 @@ def _run_one(
     best_score = -1.0
     best_ep = 0
 
-    ep2_bar = tqdm(range(1, args.stage2_epochs + 1), desc=f"{run_name} | Stage 2 (Epochs)")
-    for ep in ep2_bar:
-        model.eval()          # keep dropout/BN (if any) deterministic for frozen visual branch
-        model.motif_head.train()
-        ep_losses = []
-        pbar = tqdm(dl_tr, desc=f"{run_name} | S2 Ep {ep:02d}/{args.stage2_epochs}", leave=False)
-        for batch in pbar:
-            frames = batch["frames"].to(device, non_blocking=True)
-            c_geo_b = batch["c_geo"].to(device, non_blocking=True)
-            yb = batch["label"].to(device, non_blocking=True)
-            opt2.zero_grad()
-            with torch.amp.autocast("cuda", enabled=(args.amp and device.type == "cuda")):
-                with torch.no_grad():
-                    x_vis = model.visual_branch.encode_video_windows(frames, num_windows=model.cfg.visual.num_windows)
-                    bn_out = model.bottleneck(x_vis)
-                    c_seq = model._assemble_concept_sequence(bn_out, geo_direct=c_geo_b)
-                m_out = model.motif_head(c_seq.detach())
+    if args.cache_stage2:
+        tr_cache = _extract_stage2_concept_cache(model, dl_tr, device, args.amp, desc=f"{run_name} | Cache S2 Train")
+        va_cache = _extract_stage2_concept_cache(model, dl_va, device, args.amp, desc=f"{run_name} | Cache S2 Val")
+        te_cache = _extract_stage2_concept_cache(model, dl_te, device, args.amp, desc=f"{run_name} | Cache S2 Test")
+        dl_s2_tr = DataLoader(TensorDataset(tr_cache["c_seq"], tr_cache["labels"]), batch_size=args.stage2_batch_size, shuffle=True)
+
+        ep2_bar = tqdm(range(1, args.stage2_epochs + 1), desc=f"{run_name} | Stage 2 Cached (Epochs)")
+        for ep in ep2_bar:
+            model.eval()
+            model.motif_head.train()
+            ep_losses = []
+            for c_b, yb in dl_s2_tr:
+                c_b = c_b.to(device)
+                yb = yb.to(device)
+                opt2.zero_grad()
+                m_out = model.motif_head(c_b)
                 logits = m_out["logits"] + prior_bias
                 loss = (
                     F.cross_entropy(logits, yb)
                     + args.lambda_l1 * model.motif_head.l1_weight_penalty()
                     + args.lambda_sparse * model.motif_head.sparse_act_penalty(m_out["z"])
                 )
-            scaler.scale(loss).backward()
-            scaler.step(opt2)
-            scaler.update()
-            ep_losses.append(float(loss.item()))
-            pbar.set_postfix(loss=f"{loss.item():.4f}")
-        sched2.step()
+                loss.backward()
+                opt2.step()
+                ep_losses.append(float(loss.item()))
+            sched2.step()
 
-        tr_loss = float(np.mean(ep_losses))
-        val_m, _, _ = evaluate_stage2(model, dl_va, device, use_amp=args.amp, desc=f"{run_name} | S2 Val")
-        sel_score = val_m["acc_pct"] + 10.0 * val_m["macro_f1"]
-        if sel_score >= best_score:
-            best_score = sel_score
-            best_ep = ep
-            torch.save({"epoch": ep, "model": model.state_dict(), "val_metrics": val_m}, s2_best_p)
-        ep2_bar.set_postfix(loss=f"{tr_loss:.4f}", val_acc=f"{val_m['acc_pct']:.2f}%", f1=f"{val_m['macro_f1']:.4f}", best=f"ep{best_ep}")
-        print(
-            f"[{run_name}] Stage 2 Ep {ep:02d}/{args.stage2_epochs} | loss={tr_loss:.4f} | "
-            f"val_acc={val_m['acc_pct']:.2f}% | val_f1={val_m['macro_f1']:.4f} | "
-            f"val_uar={val_m['uar']:.4f} | best@{best_ep}"
-        )
+            tr_loss = float(np.mean(ep_losses))
+            val_m, _, _ = _evaluate_stage2_cached(model, va_cache, device)
+            sel_score = val_m["acc_pct"] + 10.0 * val_m["macro_f1"]
+            if sel_score >= best_score:
+                best_score = sel_score
+                best_ep = ep
+                torch.save({"epoch": ep, "model": model.state_dict(), "val_metrics": val_m}, s2_best_p)
+            ep2_bar.set_postfix(loss=f"{tr_loss:.4f}", val_acc=f"{val_m['acc_pct']:.2f}%", f1=f"{val_m['macro_f1']:.4f}", best=f"ep{best_ep}")
+            print(
+                f"[{run_name}] Stage 2 Ep {ep:02d}/{args.stage2_epochs} | loss={tr_loss:.4f} | "
+                f"val_acc={val_m['acc_pct']:.2f}% | val_f1={val_m['macro_f1']:.4f} | "
+                f"val_uar={val_m['uar']:.4f} | best@{best_ep}"
+            )
 
-    # Final epoch eval ("at convergence") + Best checkpoint eval
-    val_final_m, _, _ = evaluate_stage2(model, dl_va, device, use_amp=args.amp, desc=f"{run_name} | Final Val")
-    test_final_m, _, _ = evaluate_stage2(model, dl_te, device, use_amp=args.amp, desc=f"{run_name} | Final Test")
+        val_final_m, _, _ = _evaluate_stage2_cached(model, va_cache, device)
+        test_final_m, _, _ = _evaluate_stage2_cached(model, te_cache, device)
 
-    if s2_best_p.is_file():
-        best_ckpt = torch.load(s2_best_p, map_location="cpu", weights_only=False)
-        model.load_state_dict(best_ckpt["model"], strict=True)
+        if s2_best_p.is_file():
+            best_ckpt = torch.load(s2_best_p, map_location="cpu", weights_only=False)
+            model.load_state_dict(best_ckpt["model"], strict=True)
 
-    val_m, df_val, _ = evaluate_stage2(model, dl_va, device, use_amp=args.amp, desc=f"{run_name} | Best Val", concept_names=concept_names, collect_details=True)
-    test_m, df_test, te_exp = evaluate_stage2(model, dl_te, device, use_amp=args.amp, desc=f"{run_name} | Best Test", concept_names=concept_names, collect_details=True)
+        val_m, df_val, _ = _evaluate_stage2_cached(model, va_cache, device, concept_names=concept_names, collect_details=True)
+        test_m, df_test, te_exp = _evaluate_stage2_cached(model, te_cache, device, concept_names=concept_names, collect_details=True)
+    else:
+        ep2_bar = tqdm(range(1, args.stage2_epochs + 1), desc=f"{run_name} | Stage 2 (Epochs)")
+        for ep in ep2_bar:
+            model.eval()          # keep dropout/BN (if any) deterministic for frozen visual branch
+            model.motif_head.train()
+            ep_losses = []
+            pbar = tqdm(dl_tr, desc=f"{run_name} | S2 Ep {ep:02d}/{args.stage2_epochs}", leave=False)
+            for batch in pbar:
+                frames = batch["frames"].to(device, non_blocking=True)
+                c_geo_b = batch["c_geo"].to(device, non_blocking=True)
+                yb = batch["label"].to(device, non_blocking=True)
+                opt2.zero_grad()
+                with torch.amp.autocast("cuda", enabled=(args.amp and device.type == "cuda")):
+                    with torch.no_grad():
+                        x_vis = model.visual_branch.encode_video_windows(frames, num_windows=model.cfg.visual.num_windows)
+                        bn_out = model.bottleneck(x_vis)
+                        c_seq = model._assemble_concept_sequence(bn_out, geo_direct=c_geo_b)
+                    m_out = model.motif_head(c_seq.detach())
+                    logits = m_out["logits"] + prior_bias
+                    loss = (
+                        F.cross_entropy(logits, yb)
+                        + args.lambda_l1 * model.motif_head.l1_weight_penalty()
+                        + args.lambda_sparse * model.motif_head.sparse_act_penalty(m_out["z"])
+                    )
+                scaler.scale(loss).backward()
+                scaler.step(opt2)
+                scaler.update()
+                ep_losses.append(float(loss.item()))
+                pbar.set_postfix(loss=f"{loss.item():.4f}")
+            sched2.step()
+
+            tr_loss = float(np.mean(ep_losses))
+            val_m, _, _ = evaluate_stage2(model, dl_va, device, use_amp=args.amp, desc=f"{run_name} | S2 Val")
+            sel_score = val_m["acc_pct"] + 10.0 * val_m["macro_f1"]
+            if sel_score >= best_score:
+                best_score = sel_score
+                best_ep = ep
+                torch.save({"epoch": ep, "model": model.state_dict(), "val_metrics": val_m}, s2_best_p)
+            ep2_bar.set_postfix(loss=f"{tr_loss:.4f}", val_acc=f"{val_m['acc_pct']:.2f}%", f1=f"{val_m['macro_f1']:.4f}", best=f"ep{best_ep}")
+            print(
+                f"[{run_name}] Stage 2 Ep {ep:02d}/{args.stage2_epochs} | loss={tr_loss:.4f} | "
+                f"val_acc={val_m['acc_pct']:.2f}% | val_f1={val_m['macro_f1']:.4f} | "
+                f"val_uar={val_m['uar']:.4f} | best@{best_ep}"
+            )
+
+        # Final epoch eval ("at convergence") + Best checkpoint eval
+        val_final_m, _, _ = evaluate_stage2(model, dl_va, device, use_amp=args.amp, desc=f"{run_name} | Final Val")
+        test_final_m, _, _ = evaluate_stage2(model, dl_te, device, use_amp=args.amp, desc=f"{run_name} | Final Test")
+
+        if s2_best_p.is_file():
+            best_ckpt = torch.load(s2_best_p, map_location="cpu", weights_only=False)
+            model.load_state_dict(best_ckpt["model"], strict=True)
+
+        val_m, df_val, _ = evaluate_stage2(model, dl_va, device, use_amp=args.amp, desc=f"{run_name} | Best Val", concept_names=concept_names, collect_details=True)
+        test_m, df_test, te_exp = evaluate_stage2(model, dl_te, device, use_amp=args.amp, desc=f"{run_name} | Best Test", concept_names=concept_names, collect_details=True)
 
     if df_val is not None:
         df_val.to_csv(run_dir / "val_predictions.csv", index=False)
@@ -615,6 +776,9 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--stage2-epochs", type=int, default=30)
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--grad-accum", type=int, default=4)
+    ap.add_argument("--cache-stage2", action="store_true", default=True)
+    ap.add_argument("--no-cache-stage2", action="store_false", dest="cache_stage2")
+    ap.add_argument("--stage2-batch-size", type=int, default=64)
     ap.add_argument("--lr-vision", type=float, default=1e-5)
     ap.add_argument("--lr-prompts", type=float, default=1e-3)
     ap.add_argument("--lr-proj", type=float, default=1e-3)

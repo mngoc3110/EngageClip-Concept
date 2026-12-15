@@ -97,9 +97,12 @@ train_engageclip_concept.main([
     "--protocol", "official",
     "--seeds", "42", "123", "2024",
     "--mode", "rgb", "--vit-mode", "frozen",
-    "--batch-size", "8", "--grad-accum", "4", "--amp", "--resume",
+    "--batch-size", "8", "--grad-accum", "4",
+    "--num-workers", "2", "--amp", "--resume",
+    "--time-budget-hours", "11.0",
 ])
 ```
+*(Ghi chú: Stage 2 mặc định bật `--cache-stage2` — trích xuất 1 lượt vector concept sau Stage 1 rồi train MoTIF trực tiếp trong ~15 giây/seed mà không thay đổi kết quả toán học; tắt bằng `--no-cache-stage2` nếu cần.)*
 
 ### Bước 1: Tạo cache khái niệm ngoại tuyến (chỉ fit lọc và FINCH trên Train)
 ```bash
