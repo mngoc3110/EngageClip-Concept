@@ -98,7 +98,7 @@ train_engageclip_concept.main([
     "--seeds", "42", "123", "2024",
     "--mode", "rgb", "--vit-mode", "frozen",
     "--batch-size", "8", "--grad-accum", "4",
-    "--num-workers", "2", "--amp", "--resume",
+    "--amp", "--resume",
     "--time-budget-hours", "11.0",
 ])
 ```
