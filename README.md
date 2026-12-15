@@ -93,16 +93,17 @@ sanity_check_tier1.main([
 train_engageclip_concept.main([
     "--faces-root", str(FACES_ROOT),
     "--concepts-cache", str(CACHE_DIR),
-    "--out-dir", "/kaggle/working/runs_official_rgb",
+    "--out-dir", "/kaggle/working/runs_official_rgb_v2",
     "--protocol", "official",
     "--seeds", "42", "123", "2024",
     "--mode", "rgb", "--vit-mode", "frozen",
+    "--lambda-geo", "5.0",
     "--batch-size", "8", "--grad-accum", "4",
     "--amp", "--resume",
     "--time-budget-hours", "11.0",
 ])
 ```
-*(Ghi chú: Stage 2 mặc định bật `--cache-stage2` — trích xuất 1 lượt vector concept sau Stage 1 rồi train MoTIF trực tiếp trong ~15 giây/seed mà không thay đổi kết quả toán học; tắt bằng `--no-cache-stage2` nếu cần.)*
+*(Ghi chú: Stage 2 mặc định bật `--cache-stage2` — trích xuất 1 lượt vector concept sau Stage 1 rồi train MoTIF trực tiếp trong ~15 giây/seed mà không thay đổi kết quả toán học; tắt bằng `--no-cache-stage2` nếu cần. Nếu đã chạy xong trích xuất trước đó và lưu `concept_cache` thành Kaggle Dataset, có thể bỏ qua bước `extract_offline_concepts` và trỏ `CACHE_DIR` thẳng tới thư mục dataset vừa gắn. Stage 1 mặc định dùng `--lambda-geo 5.0` để cân bằng thang đo giữa `soft_bce_loss` của nhánh hình học 50 chiều và `cosine_cubed_loss` của nhánh văn bản.)*
 
 ### Bước 1: Tạo cache khái niệm ngoại tuyến (chỉ fit lọc và FINCH trên Train)
 ```bash

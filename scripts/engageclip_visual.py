@@ -38,6 +38,8 @@ def load_clip_backbone(
     model_name = backbone.replace("ViT-B-32", "ViT-B/32").replace("ViT-B-16", "ViT-B/16").replace("ViT-L-14", "ViT-L/14")
     clip_model, _ = openai_clip.load(model_name, device=device, jit=False)
     clip_model = clip_model.float()
+    if not hasattr(clip_model.visual.transformer, "batch_first"):
+        clip_model.visual.transformer.batch_first = False
     return clip_model, openai_clip.tokenize
 
 
@@ -193,17 +195,23 @@ class EngageCLIPVisualBranch(nn.Module):
                     for _ in range(self.num_layers)
                 ])
                 for p in self.local_prompts:
-                    nn.init.xavier_uniform_(p)
+                    nn.init.trunc_normal_(p, std=0.02)
             if self.cfg.use_global_prompts and self.cfg.num_global_prompts > 0:
                 self.global_prompts = nn.ParameterList([
                     nn.Parameter(torch.empty(self.cfg.num_global_prompts, self.vision_width))
                     for _ in range(self.num_layers)
                 ])
                 for p in self.global_prompts:
-                    nn.init.xavier_uniform_(p)
+                    nn.init.trunc_normal_(p, std=0.02)
+
+    def _is_block_batch_first(self, block: nn.Module) -> bool:
+        attn = getattr(block, "attn", None)
+        if attn is not None and hasattr(attn, "batch_first"):
+            return bool(attn.batch_first)
+        return bool(getattr(self.visual.transformer, "batch_first", False))
 
     def _run_resblock_attn(self, block: nn.Module, x_nld: torch.Tensor) -> torch.Tensor:
-        batch_first = bool(getattr(self.visual.transformer, "batch_first", True))
+        batch_first = self._is_block_batch_first(block)
         x_in = x_nld if batch_first else x_nld.permute(1, 0, 2)
         n1 = block.ln_1(x_in)
         attn_out = block.attn(n1, n1, n1, need_weights=False)[0]
@@ -213,7 +221,7 @@ class EngageCLIPVisualBranch(nn.Module):
         return out if batch_first else out.permute(1, 0, 2)
 
     def _run_resblock_mlp(self, block: nn.Module, x_nld: torch.Tensor) -> torch.Tensor:
-        batch_first = bool(getattr(self.visual.transformer, "batch_first", True))
+        batch_first = self._is_block_batch_first(block)
         x_in = x_nld if batch_first else x_nld.permute(1, 0, 2)
         mlp_out = block.mlp(block.ln_2(x_in))
         if hasattr(block, "ls_2"):

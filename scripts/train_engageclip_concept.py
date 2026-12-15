@@ -235,27 +235,43 @@ def _eval_stage1(
     loader: DataLoader,
     device: torch.device,
     mode: str,
+    lambda_geo: float,
+    lambda_geo_cos: float,
     lambda_ortho: float,
     use_amp: bool,
     desc: str,
-) -> float:
+) -> dict[str, float]:
     model.eval()
-    losses = []
+    totals, txts, geos, geo_coss, orthos = [], [], [], [], []
+    use_txt = mode in ("rgb", "hybrid", "text_only")
+    use_geo = mode in ("rgb", "geo_only")
     for batch in tqdm(loader, desc=desc, leave=False):
         frames = batch["frames"].to(device, non_blocking=True)
         s_text = batch["s_text"].to(device, non_blocking=True)
         c_geo = batch["c_geo"].to(device, non_blocking=True)
         with torch.amp.autocast("cuda", enabled=use_amp and device.type == "cuda"):
             out = model(frames, run_stage2=False)
-            loss = torch.tensor(0.0, device=device)
-            if mode in ("rgb", "hybrid", "text_only") and out["text_raw"] is not None:
-                loss = loss + cosine_cubed_loss(out["text_raw"], s_text)
-            if mode in ("rgb", "geo_only") and out["geo_logits"] is not None:
-                loss = loss + soft_bce_loss(out["geo_logits"], c_geo)
-            if mode == "rgb":
-                loss = loss + lambda_ortho * model.bottleneck.ortho_loss()
-        losses.append(float(loss.item()))
-    return float(np.mean(losses)) if losses else 0.0
+            l_txt = cosine_cubed_loss(out["text_raw"], s_text) if (use_txt and out["text_raw"] is not None) else torch.tensor(0.0, device=device)
+            l_geo = soft_bce_loss(out["geo_logits"], c_geo) if (use_geo and out["geo_logits"] is not None) else torch.tensor(0.0, device=device)
+            l_geo_cos = cosine_cubed_loss(out["geo_logits"], c_geo) if (use_geo and lambda_geo_cos > 0 and out["geo_logits"] is not None) else torch.tensor(0.0, device=device)
+            l_ort = model.bottleneck.ortho_loss() if mode == "rgb" else torch.tensor(0.0, device=device)
+            loss = l_txt + lambda_geo * l_geo + lambda_geo_cos * l_geo_cos + lambda_ortho * l_ort
+        totals.append(float(loss.item()))
+        txts.append(float(l_txt.item()))
+        geos.append(float(l_geo.item()))
+        geo_coss.append(float(l_geo_cos.item()))
+        orthos.append(float(l_ort.item()))
+    mean_txt = float(np.mean(txts)) if txts else 0.0
+    mean_geo_cos = float(np.mean(geo_coss)) if geo_coss else 0.0
+    return {
+        "total": float(np.mean(totals)) if totals else 0.0,
+        "l_text": mean_txt,
+        "l_geo": float(np.mean(geos)) if geos else 0.0,
+        "l_geo_cos": mean_geo_cos,
+        "l_ortho": float(np.mean(orthos)) if orthos else 0.0,
+        "cos3": (1.0 - mean_txt) if (txts and use_txt) else 0.0,
+        "cos3_geo": (1.0 - mean_geo_cos) if (geo_coss and use_geo and lambda_geo_cos > 0) else 0.0,
+    }
 
 
 @torch.no_grad()
@@ -559,7 +575,7 @@ def _run_one(
         model.set_stage(1)
         opt1 = torch.optim.AdamW(
             model.get_stage1_param_groups(
-                lr_vision=args.lr_vision, lr_temporal=args.lr_proj, lr_prompts=args.lr_prompts, lr_proj=args.lr_proj
+                lr_vision=args.lr_vision, lr_temporal=args.lr_temporal, lr_prompts=args.lr_prompts, lr_proj=args.lr_proj
             )
         )
         total_steps = max(args.stage1_epochs * max(len(dl_tr) // max(args.grad_accum, 1), 1), 1)
@@ -571,7 +587,7 @@ def _run_one(
         for ep in ep1_bar:
             model.train()
             opt1.zero_grad()
-            ep_losses = []
+            ep_losses, ep_txts, ep_geos, ep_geo_coss = [], [], [], []
             pbar = tqdm(dl_tr, desc=f"{run_name} | S1 Ep {ep:02d}/{args.stage1_epochs}", leave=False)
             for bi, batch in enumerate(pbar):
                 frames = batch["frames"].to(device, non_blocking=True)
@@ -579,32 +595,65 @@ def _run_one(
                 c_geo_b = batch["c_geo"].to(device, non_blocking=True)
                 with torch.amp.autocast("cuda", enabled=(args.amp and device.type == "cuda")):
                     out = model(frames, run_stage2=False)
-                    loss = torch.tensor(0.0, device=device)
-                    if args.mode in ("rgb", "hybrid", "text_only") and out["text_raw"] is not None:
-                        loss = loss + cosine_cubed_loss(out["text_raw"], s_txt_b)
-                    if args.mode in ("rgb", "geo_only") and out["geo_logits"] is not None:
-                        loss = loss + soft_bce_loss(out["geo_logits"], c_geo_b)
-                    if args.mode == "rgb":
-                        loss = loss + args.lambda_ortho * model.bottleneck.ortho_loss()
+                    l_txt = (
+                        cosine_cubed_loss(out["text_raw"], s_txt_b)
+                        if (args.mode in ("rgb", "hybrid", "text_only") and out["text_raw"] is not None)
+                        else torch.tensor(0.0, device=device)
+                    )
+                    use_geo_b = args.mode in ("rgb", "geo_only") and out["geo_logits"] is not None
+                    l_geo = soft_bce_loss(out["geo_logits"], c_geo_b) if use_geo_b else torch.tensor(0.0, device=device)
+                    l_geo_cos = (
+                        cosine_cubed_loss(out["geo_logits"], c_geo_b)
+                        if (use_geo_b and args.lambda_geo_cos > 0)
+                        else torch.tensor(0.0, device=device)
+                    )
+                    l_ort = model.bottleneck.ortho_loss() if args.mode == "rgb" else torch.tensor(0.0, device=device)
+                    loss = l_txt + args.lambda_geo * l_geo + args.lambda_geo_cos * l_geo_cos + args.lambda_ortho * l_ort
                     loss_scaled = loss / max(args.grad_accum, 1)
 
                 scaler.scale(loss_scaled).backward()
                 ep_losses.append(float(loss.item()))
+                ep_txts.append(float(l_txt.item()))
+                ep_geos.append(float(l_geo.item()))
+                ep_geo_coss.append(float(l_geo_cos.item()))
                 if (bi + 1) % args.grad_accum == 0 or (bi + 1) == len(dl_tr):
                     scaler.step(opt1)
                     scaler.update()
                     opt1.zero_grad()
                     step += 1
                     _set_warmup_cosine_lr(opt1, step, total_steps, warmup_steps)
-                pbar.set_postfix(loss=f"{loss.item():.4f}")
+                pbar.set_postfix(loss=f"{loss.item():.4f}", txt=f"{l_txt.item():.4f}", g_cos=f"{l_geo_cos.item():.4f}")
 
             tr_loss = float(np.mean(ep_losses))
-            val_s1 = _eval_stage1(model, dl_va, device, args.mode, args.lambda_ortho, args.amp, desc=f"{run_name} | S1 Val")
-            if val_s1 <= best_s1:
-                best_s1 = val_s1
-                torch.save({"epoch": ep, "model": _trainable_state_dict(model), "val_loss": val_s1}, s1_best_p)
-            ep1_bar.set_postfix(tr=f"{tr_loss:.4f}", val=f"{val_s1:.4f}", best=f"{best_s1:.4f}")
-            print(f"[{run_name}] Stage 1 Ep {ep:02d}/{args.stage1_epochs} | train_loss={tr_loss:.4f} | val_loss={val_s1:.4f}")
+            tr_l_text = float(np.mean(ep_txts))
+            tr_l_geo = float(np.mean(ep_geos))
+            tr_l_geo_cos = float(np.mean(ep_geo_coss))
+            val_s1 = _eval_stage1(
+                model,
+                dl_va,
+                device,
+                args.mode,
+                args.lambda_geo,
+                args.lambda_geo_cos,
+                args.lambda_ortho,
+                args.amp,
+                desc=f"{run_name} | S1 Val",
+            )
+            if val_s1["total"] <= best_s1:
+                best_s1 = val_s1["total"]
+                torch.save({"epoch": ep, "model": _trainable_state_dict(model), "val_loss": val_s1["total"], "val_stats": val_s1}, s1_best_p)
+            ep1_bar.set_postfix(
+                tr=f"{tr_loss:.4f}",
+                val=f"{val_s1['total']:.4f}",
+                cos_t=f"{val_s1['cos3']:.3f}",
+                cos_g=f"{val_s1['cos3_geo']:.3f}",
+                best=f"{best_s1:.4f}",
+            )
+            print(
+                f"[{run_name}] Stage 1 Ep {ep:02d}/{args.stage1_epochs} | "
+                f"tr={tr_loss:.4f} (txt={tr_l_text:.4f}, geo_bce={tr_l_geo:.4f}, geo_cos={tr_l_geo_cos:.4f}) | "
+                f"val={val_s1['total']:.4f} (cos3_txt={val_s1['cos3']:.4f}, cos3_geo={val_s1['cos3_geo']:.4f}, geo_bce={val_s1['l_geo']:.4f}, ortho={val_s1['l_ortho']:.4f})"
+            )
 
             if args.time_budget_hours > 0 and (time.time() - t_start) / 3600.0 >= args.time_budget_hours:
                 print(f"[Pause] Đạt giới hạn --time-budget-hours={args.time_budget_hours}h tại Stage 1.")
@@ -615,6 +664,11 @@ def _run_one(
         model.load_state_dict(s1_ckpt["model"], strict=False)
 
     _fit_stage1_scale_stats(model, dl_tr_eval, device, use_amp=args.amp)
+    txt_std_mean = float(model.bottleneck.text_std.mean().item()) if model.bottleneck.num_text > 0 else 0.0
+    geo_std_mean = float(model.bottleneck.geo_std.mean().item()) if model.bottleneck.num_geo > 0 else 0.0
+    print(f"[{run_name}] Stage 1 Concept Std | text_std_mean={txt_std_mean:.5f} | geo_std_mean={geo_std_mean:.5f}")
+    if (args.mode in ("rgb", "hybrid", "text_only") and txt_std_mean < 1e-3) or (args.mode in ("rgb", "geo_only") and geo_std_mean < 1e-3):
+        print(f"[WARNING] [{run_name}] Concept bottleneck variance near zero (text={txt_std_mean:.5f}, geo={geo_std_mean:.5f}); check visual backbone / learning rate!")
 
     # Optional logit adjustment prior from Train labels
     cls_counts = np.bincount(labels[tr_m], minlength=4).astype(np.float64)
@@ -780,9 +834,12 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--no-cache-stage2", action="store_false", dest="cache_stage2")
     ap.add_argument("--stage2-batch-size", type=int, default=64)
     ap.add_argument("--lr-vision", type=float, default=1e-5)
-    ap.add_argument("--lr-prompts", type=float, default=1e-3)
-    ap.add_argument("--lr-proj", type=float, default=1e-3)
+    ap.add_argument("--lr-temporal", type=float, default=2e-4)
+    ap.add_argument("--lr-prompts", type=float, default=5e-4)
+    ap.add_argument("--lr-proj", type=float, default=5e-3)
     ap.add_argument("--lr-motif", type=float, default=5e-3)
+    ap.add_argument("--lambda-geo", type=float, default=5.0, help="Weight for Stage-1 soft_bce_loss so sparse 50-dim FINCH soft-BCE (~0.12) balances cosine_cubed_loss (~1.0)")
+    ap.add_argument("--lambda-geo-cos", type=float, default=0.5, help="Auxiliary masked cosine-cubed weight on geo_logits to align clip-to-clip geometric variance under sparse targets")
     ap.add_argument("--lambda-ortho", type=float, default=0.1)
     ap.add_argument("--lambda-l1", type=float, default=2e-4)
     ap.add_argument("--lambda-sparse", type=float, default=1e-4)

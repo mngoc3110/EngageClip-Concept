@@ -33,16 +33,23 @@ except ImportError:
 
 
 def cosine_cubed_loss(pred: torch.Tensor, target: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
-    """LF-CBM / DANCE / TraCE cosine cubed loss over flattened `(B*T, C)` standardized activations."""
+    """LF-CBM / DANCE / TraCE cosine cubed loss over active `(B*T, C)` columns."""
     p = pred.reshape(-1, pred.shape[-1]).float()
     t = target.reshape(-1, target.shape[-1]).float()
 
+    t_std = t.std(dim=0, unbiased=False)
+    active = t_std > eps
+    if not torch.any(active):
+        return pred.sum() * 0.0
+
+    p = p[:, active]
+    t = t[:, active]
     p = (p - p.mean(dim=0, keepdim=True)) / (p.std(dim=0, unbiased=False, keepdim=True) + eps)
-    t = (t - t.mean(dim=0, keepdim=True)) / (t.std(dim=0, unbiased=False, keepdim=True) + eps)
+    t = (t - t.mean(dim=0, keepdim=True)) / (t_std[active].unsqueeze(0) + eps)
 
     p3 = p.pow(3)
     t3 = t.pow(3)
-    # Cosine similarity along feature/sample batch or per-sample; LF-CBM matches per concept vector across batch
+    # Cosine similarity per active concept vector across batch/windows
     p_norm = p3 / (p3.norm(dim=0, keepdim=True) + eps)
     t_norm = t3 / (t3.norm(dim=0, keepdim=True) + eps)
     cos_per_concept = (p_norm * t_norm).sum(dim=0)
@@ -65,11 +72,12 @@ def row_orthogonality_loss(w_a: torch.Tensor, w_b: torch.Tensor, eps: float = 1e
 class DisentangledConceptBottleneck(nn.Module):
     """Dual linear concept projections (`W_text`, `W_geo`) + scale alignment buffers."""
 
-    def __init__(self, embed_dim: int, num_text: int, num_geo: int) -> None:
+    def __init__(self, embed_dim: int, num_text: int, num_geo: int, vis_scale: float = 10.0) -> None:
         super().__init__()
         self.embed_dim = int(embed_dim)
         self.num_text = int(num_text)
         self.num_geo = int(num_geo)
+        self.vis_scale = float(vis_scale)
 
         self.proj_text = nn.Linear(self.embed_dim, self.num_text) if self.num_text > 0 else None
         self.proj_geo = nn.Linear(self.embed_dim, self.num_geo) if self.num_geo > 0 else None
@@ -85,7 +93,7 @@ class DisentangledConceptBottleneck(nn.Module):
             nn.init.zeros_(self.proj_text.bias)
         if self.proj_geo is not None:
             nn.init.trunc_normal_(self.proj_geo.weight, std=0.02)
-            nn.init.zeros_(self.proj_geo.bias)
+            nn.init.constant_(self.proj_geo.bias, -3.0)
 
     @torch.no_grad()
     def set_text_stats(self, mean: torch.Tensor, std: torch.Tensor) -> None:
@@ -100,9 +108,10 @@ class DisentangledConceptBottleneck(nn.Module):
             self.geo_std.copy_(std.clamp_min(1e-4).to(self.geo_std.device, dtype=self.geo_std.dtype))
 
     def forward(self, x_vis: torch.Tensor) -> dict[str, torch.Tensor | None]:
-        # x_vis: (B, T, D)
-        text_raw = self.proj_text(x_vis) if self.proj_text is not None else None
-        geo_logits = self.proj_geo(x_vis) if self.proj_geo is not None else None
+        # x_vis: (B, T, D) -> L2-normalize to CLIP unit-sphere before concept projections
+        x_norm = F.normalize(x_vis.float(), dim=-1).to(x_vis.dtype) * self.vis_scale
+        text_raw = self.proj_text(x_norm) if self.proj_text is not None else None
+        geo_logits = self.proj_geo(x_norm) if self.proj_geo is not None else None
         geo_probs = torch.sigmoid(geo_logits) if geo_logits is not None else None
         return {
             "text_raw": text_raw,
@@ -355,7 +364,7 @@ class EngageCLIPConceptModel(nn.Module):
         proj_wd = [p for n, p in self.bottleneck.named_parameters() if p.requires_grad and "bias" not in n]
         proj_nowd = [p for n, p in self.bottleneck.named_parameters() if p.requires_grad and "bias" in n]
         if proj_wd:
-            groups.append({"params": proj_wd, "lr": lr_proj, "base_lr": lr_proj, "weight_decay": weight_decay, "group": "proj_wd"})
+            groups.append({"params": proj_wd, "lr": lr_proj, "base_lr": lr_proj, "weight_decay": min(weight_decay, 1e-4), "group": "proj_wd"})
         if proj_nowd:
             groups.append({"params": proj_nowd, "lr": lr_proj, "base_lr": lr_proj, "weight_decay": 0.0, "group": "proj_nowd"})
         return groups
