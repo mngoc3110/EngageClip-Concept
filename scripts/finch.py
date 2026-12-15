@@ -13,7 +13,12 @@ from scipy.sparse.csgraph import connected_components
 from tqdm.auto import tqdm
 
 
-def _first_neighbor_indices(feats: np.ndarray, metric: str = "cosine", batch_size: int = 2048) -> np.ndarray:
+def _first_neighbor_indices(
+    feats: np.ndarray,
+    metric: str = "cosine",
+    batch_size: int = 2048,
+    desc: str | None = None,
+) -> np.ndarray:
     """Compute exact 1-nearest-neighbor index (excluding self) in chunked batches."""
     n = feats.shape[0]
     if n <= 1:
@@ -27,7 +32,11 @@ def _first_neighbor_indices(feats: np.ndarray, metric: str = "cosine", batch_siz
     nn_idx = np.empty(n, dtype=np.int64)
     x_sq = np.sum(x * x, axis=1) if metric == "euclidean" else None
 
-    for start in range(0, n, batch_size):
+    starts = range(0, n, batch_size)
+    if n > batch_size:
+        starts = tqdm(starts, desc=desc or f"FINCH 1-NN (N={n})", leave=False)
+
+    for start in starts:
         end = min(start + batch_size, n)
         xb = x[start:end]
         if metric == "cosine":
@@ -49,10 +58,10 @@ def _first_neighbor_indices(feats: np.ndarray, metric: str = "cosine", batch_siz
     return nn_idx
 
 
-def _finch_step(feats: np.ndarray, metric: str = "cosine") -> tuple[np.ndarray, int]:
+def _finch_step(feats: np.ndarray, metric: str = "cosine", desc: str | None = None) -> tuple[np.ndarray, int]:
     """Run one FINCH merge step using 1-NN symmetric + transitive adjacency."""
     n = feats.shape[0]
-    first_nb = _first_neighbor_indices(feats, metric=metric)
+    first_nb = _first_neighbor_indices(feats, metric=metric, desc=desc)
 
     # Adjacency A[i, j] = 1 if j == nn(i) or i == nn(j) or nn(i) == nn(j)
     rows = np.arange(n, dtype=np.int64)
@@ -109,8 +118,8 @@ def finch_cluster(
     orig_labels: np.ndarray | None = None
 
     pbar = tqdm(range(max_levels), desc=desc, leave=False)
-    for _ in pbar:
-        step_labels, k = _finch_step(cur_feats, metric=metric)
+    for lvl in pbar:
+        step_labels, k = _finch_step(cur_feats, metric=metric, desc=f"{desc} L{lvl + 1}")
         if k >= cur_feats.shape[0] or k < 1:
             break
         if orig_labels is None:
@@ -119,7 +128,7 @@ def finch_cluster(
             orig_labels = step_labels[orig_labels]
         partitions.append(orig_labels.copy())
         num_clusters.append(k)
-        pbar.set_postfix(k=k)
+        pbar.set_postfix(level=lvl + 1, k=k)
         if k <= 1:
             break
         cur_feats = _cluster_means(feats, orig_labels, k)
@@ -146,11 +155,16 @@ def select_partition(
     return partitions[best_idx], int(num_clusters[best_idx])
 
 
-def compute_centroids_and_medoids(feats: np.ndarray, labels: np.ndarray, num_clust: int) -> tuple[np.ndarray, np.ndarray]:
+def compute_centroids_and_medoids(
+    feats: np.ndarray,
+    labels: np.ndarray,
+    num_clust: int,
+    desc: str = "FINCH Medoids",
+) -> tuple[np.ndarray, np.ndarray]:
     """Compute Euclidean/L2 centroids and real dataset medoid index per cluster."""
     centroids = _cluster_means(feats, labels, num_clust)
     medoids = np.zeros(num_clust, dtype=np.int64)
-    for k in range(num_clust):
+    for k in tqdm(range(num_clust), desc=desc, leave=False):
         members = np.flatnonzero(labels == k)
         if len(members) == 0:
             medoids[k] = 0
@@ -166,20 +180,30 @@ def soft_assign_l1(
     centroids: np.ndarray,
     gamma: float | None = None,
     metric: str = "euclidean",
+    batch_size: int = 8192,
+    desc: str = "FINCH Soft-Assign L1",
 ) -> tuple[np.ndarray, float]:
     """Compute L1-normalized soft cluster assignment probabilities `probs ∈ [0, 1]^(N, K)`."""
     x = feats.astype(np.float32, copy=False)
     c = centroids.astype(np.float32, copy=False)
+    n = x.shape[0]
+    k_cnt = c.shape[0]
+    dist2 = np.empty((n, k_cnt), dtype=np.float32)
 
     if metric == "cosine":
         xn = x / np.maximum(np.linalg.norm(x, axis=1, keepdims=True), 1e-8)
         cn = c / np.maximum(np.linalg.norm(c, axis=1, keepdims=True), 1e-8)
-        # Squared chordal distance in [0, 4]
-        dist2 = np.maximum(2.0 - 2.0 * (xn @ cn.T), 0.0)
+        for start in tqdm(range(0, n, batch_size), desc=desc, leave=False):
+            end = min(start + batch_size, n)
+            # Squared chordal distance in [0, 4]
+            dist2[start:end] = np.maximum(2.0 - 2.0 * (xn[start:end] @ cn.T), 0.0)
     else:
-        x_sq = np.sum(x * x, axis=1, keepdims=True)
         c_sq = np.sum(c * c, axis=1, keepdims=True).T
-        dist2 = np.maximum(x_sq + c_sq - 2.0 * (x @ c.T), 0.0)
+        for start in tqdm(range(0, n, batch_size), desc=desc, leave=False):
+            end = min(start + batch_size, n)
+            xb = x[start:end]
+            x_sq = np.sum(xb * xb, axis=1, keepdims=True)
+            dist2[start:end] = np.maximum(x_sq + c_sq - 2.0 * (xb @ c.T), 0.0)
 
     if gamma is None or gamma <= 0:
         min_d2 = np.min(dist2, axis=1)

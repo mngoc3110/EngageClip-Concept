@@ -116,6 +116,15 @@ def compute_all_metrics(logits: np.ndarray, targets: np.ndarray) -> dict[str, An
     }
 
 
+def _scan_existing_npz(faces_dir: Path, expected_total: int | None = None) -> set[str]:
+    existing: set[str] = set()
+    with os.scandir(faces_dir) as it:
+        for entry in tqdm(it, total=expected_total, desc="Quét danh sách faces_npz", leave=False):
+            if entry.name.endswith(".npz") and entry.is_file():
+                existing.add(entry.name[:-4])
+    return existing
+
+
 class ConceptVideoDataset(Dataset):
     """Loads `.npz` face clips paired with cached offline soft concept targets `(S_text, C_geo)`."""
 
@@ -130,6 +139,7 @@ class ConceptVideoDataset(Dataset):
         is_train: bool,
         dual_train_views: bool = True,
         image_size: int = 224,
+        existing_ids: set[str] | None = None,
     ) -> None:
         self.faces_dir = faces_dir
         self.is_train = is_train
@@ -138,7 +148,10 @@ class ConceptVideoDataset(Dataset):
         self.samples: list[tuple[int, str, int, str, str]] = []
 
         for orig_i, (cid, lbl, subj) in enumerate(zip(clip_ids, labels, subjects)):
-            if not (faces_dir / f"{cid}.npz").is_file():
+            if existing_ids is not None:
+                if cid not in existing_ids:
+                    continue
+            elif not (faces_dir / f"{cid}.npz").is_file():
                 continue
             self.samples.append((orig_i, cid, int(lbl), subj, "view_0"))
             if is_train and dual_train_views:
@@ -406,10 +419,11 @@ def _run_one(
     te_m = splits == "Test"
 
     faces_dir = args.faces_root / "faces_npz"
-    ds_tr = ConceptVideoDataset(clip_ids[tr_m].tolist(), labels[tr_m].tolist(), subjects[tr_m].tolist(), s_text[tr_m], c_geo[tr_m], faces_dir, is_train=True, dual_train_views=args.dual_train_views)
-    ds_tr_eval = ConceptVideoDataset(clip_ids[tr_m].tolist(), labels[tr_m].tolist(), subjects[tr_m].tolist(), s_text[tr_m], c_geo[tr_m], faces_dir, is_train=False)
-    ds_va = ConceptVideoDataset(clip_ids[va_m].tolist(), labels[va_m].tolist(), subjects[va_m].tolist(), s_text[va_m], c_geo[va_m], faces_dir, is_train=False)
-    ds_te = ConceptVideoDataset(clip_ids[te_m].tolist(), labels[te_m].tolist(), subjects[te_m].tolist(), s_text[te_m], c_geo[te_m], faces_dir, is_train=False)
+    existing_ids = _scan_existing_npz(faces_dir, expected_total=len(clip_ids))
+    ds_tr = ConceptVideoDataset(clip_ids[tr_m].tolist(), labels[tr_m].tolist(), subjects[tr_m].tolist(), s_text[tr_m], c_geo[tr_m], faces_dir, is_train=True, dual_train_views=args.dual_train_views, existing_ids=existing_ids)
+    ds_tr_eval = ConceptVideoDataset(clip_ids[tr_m].tolist(), labels[tr_m].tolist(), subjects[tr_m].tolist(), s_text[tr_m], c_geo[tr_m], faces_dir, is_train=False, existing_ids=existing_ids)
+    ds_va = ConceptVideoDataset(clip_ids[va_m].tolist(), labels[va_m].tolist(), subjects[va_m].tolist(), s_text[va_m], c_geo[va_m], faces_dir, is_train=False, existing_ids=existing_ids)
+    ds_te = ConceptVideoDataset(clip_ids[te_m].tolist(), labels[te_m].tolist(), subjects[te_m].tolist(), s_text[te_m], c_geo[te_m], faces_dir, is_train=False, existing_ids=existing_ids)
 
     dl_tr = DataLoader(ds_tr, batch_size=args.batch_size, shuffle=True, num_workers=args.num_workers, pin_memory=(device.type == "cuda"), drop_last=False)
     dl_tr_eval = DataLoader(ds_tr_eval, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, pin_memory=(device.type == "cuda"))
@@ -443,7 +457,8 @@ def _run_one(
         step = 0
         best_s1 = float("inf")
 
-        for ep in range(1, args.stage1_epochs + 1):
+        ep1_bar = tqdm(range(1, args.stage1_epochs + 1), desc=f"{run_name} | Stage 1 (Epochs)")
+        for ep in ep1_bar:
             model.train()
             opt1.zero_grad()
             ep_losses = []
@@ -473,11 +488,13 @@ def _run_one(
                     _set_warmup_cosine_lr(opt1, step, total_steps, warmup_steps)
                 pbar.set_postfix(loss=f"{loss.item():.4f}")
 
+            tr_loss = float(np.mean(ep_losses))
             val_s1 = _eval_stage1(model, dl_va, device, args.mode, args.lambda_ortho, args.amp, desc=f"{run_name} | S1 Val")
-            print(f"[{run_name}] Stage 1 Ep {ep:02d}/{args.stage1_epochs} | train_loss={np.mean(ep_losses):.4f} | val_loss={val_s1:.4f}")
             if val_s1 <= best_s1:
                 best_s1 = val_s1
                 torch.save({"epoch": ep, "model": _trainable_state_dict(model), "val_loss": val_s1}, s1_best_p)
+            ep1_bar.set_postfix(tr=f"{tr_loss:.4f}", val=f"{val_s1:.4f}", best=f"{best_s1:.4f}")
+            print(f"[{run_name}] Stage 1 Ep {ep:02d}/{args.stage1_epochs} | train_loss={tr_loss:.4f} | val_loss={val_s1:.4f}")
 
             if args.time_budget_hours > 0 and (time.time() - t_start) / 3600.0 >= args.time_budget_hours:
                 print(f"[Pause] Đạt giới hạn --time-budget-hours={args.time_budget_hours}h tại Stage 1.")
@@ -501,7 +518,8 @@ def _run_one(
     best_score = -1.0
     best_ep = 0
 
-    for ep in range(1, args.stage2_epochs + 1):
+    ep2_bar = tqdm(range(1, args.stage2_epochs + 1), desc=f"{run_name} | Stage 2 (Epochs)")
+    for ep in ep2_bar:
         model.eval()          # keep dropout/BN (if any) deterministic for frozen visual branch
         model.motif_head.train()
         ep_losses = []
@@ -530,14 +548,16 @@ def _run_one(
             pbar.set_postfix(loss=f"{loss.item():.4f}")
         sched2.step()
 
+        tr_loss = float(np.mean(ep_losses))
         val_m, _, _ = evaluate_stage2(model, dl_va, device, use_amp=args.amp, desc=f"{run_name} | S2 Val")
         sel_score = val_m["acc_pct"] + 10.0 * val_m["macro_f1"]
         if sel_score >= best_score:
             best_score = sel_score
             best_ep = ep
             torch.save({"epoch": ep, "model": model.state_dict(), "val_metrics": val_m}, s2_best_p)
+        ep2_bar.set_postfix(loss=f"{tr_loss:.4f}", val_acc=f"{val_m['acc_pct']:.2f}%", f1=f"{val_m['macro_f1']:.4f}", best=f"ep{best_ep}")
         print(
-            f"[{run_name}] Stage 2 Ep {ep:02d}/{args.stage2_epochs} | loss={np.mean(ep_losses):.4f} | "
+            f"[{run_name}] Stage 2 Ep {ep:02d}/{args.stage2_epochs} | loss={tr_loss:.4f} | "
             f"val_acc={val_m['acc_pct']:.2f}% | val_f1={val_m['macro_f1']:.4f} | "
             f"val_uar={val_m['uar']:.4f} | best@{best_ep}"
         )

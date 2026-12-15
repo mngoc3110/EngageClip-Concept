@@ -153,6 +153,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--out-json", type=Path, default=None)
     args = ap.parse_args(argv)
 
+    print(f"[Sanity] Đang nạp cache {args.concepts_cache} ...")
     bundle = torch.load(args.concepts_cache, map_location="cpu", weights_only=False)
     splits = np.array(bundle["splits"])
     labels = torch.tensor(bundle["labels"], dtype=torch.long)
@@ -185,12 +186,14 @@ def main(argv: list[str] | None = None) -> None:
     t_names = list(bundle["concept_names_text"])
     g_names = list(bundle["concept_names_geo"]) + ["geo:missing_face_ratio"]
 
-    results = []
-    for tag, x_tr, x_va, x_te, names in [
+    mode_specs = [
         ("text_only", xt_tr, xt_va, xt_te, t_names),
         ("geo_only", xg_tr, xg_va, xg_te, g_names),
         ("text+geo", xc_tr, xc_va, xc_te, t_names + g_names),
-    ]:
+    ]
+    results = []
+    modes_bar = tqdm(mode_specs, desc="Kiểm định Tầng 1 (3 chế độ)")
+    for tag, x_tr, x_va, x_te, names in modes_bar:
         res = _run_probe(
             x_tr, labels[tr], x_va, labels[va], x_te, labels[te],
             subj_te=subjects[te], concept_names=names,
@@ -198,6 +201,7 @@ def main(argv: list[str] | None = None) -> None:
         )
         results.append(res)
         tm = res["test"]
+        modes_bar.set_postfix(mode=tag, acc=f"{tm['acc_pct']:.2f}%", f1=f"{tm['macro_f1']:.3f}")
         print(
             f"[{tag:9s}] Val={res['val']['acc_pct']:5.2f}% | "
             f"Test Acc={tm['acc_pct']:5.2f}% | F1={tm['macro_f1']:.4f} | "

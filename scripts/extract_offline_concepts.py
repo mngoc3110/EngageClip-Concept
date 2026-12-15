@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -77,6 +78,15 @@ def _select_device(pref: str) -> torch.device:
     return torch.device("cpu")
 
 
+def _scan_existing_npz(faces_dir: Path, expected_total: int | None = None) -> set[str]:
+    existing: set[str] = set()
+    with os.scandir(faces_dir) as it:
+        for entry in tqdm(it, total=expected_total, desc="Quét danh sách faces_npz", leave=False):
+            if entry.name.endswith(".npz") and entry.is_file():
+                existing.add(entry.name[:-4])
+    return existing
+
+
 def _load_split_df(faces_root: Path, protocol: str, fold: int) -> tuple[pd.DataFrame, str]:
     splits_dir = faces_root / "splits"
     if protocol == "official":
@@ -94,8 +104,9 @@ def _load_split_df(faces_root: Path, protocol: str, fold: int) -> tuple[pd.DataF
         raise ValueError(f"Unknown protocol: {protocol}")
 
     faces_dir = faces_root / "faces_npz"
-    keep = [i for i, cid in enumerate(df["clip_id"]) if (faces_dir / f"{cid}.npz").is_file()]
-    return df.iloc[keep].reset_index(drop=True), tag
+    existing = _scan_existing_npz(faces_dir, expected_total=len(df))
+    keep_mask = df["clip_id"].astype(str).isin(existing)
+    return df.loc[keep_mask].reset_index(drop=True), tag
 
 
 def _stratified_cap(df: pd.DataFrame, max_clips: int, seed: int = 42) -> pd.DataFrame:
@@ -316,6 +327,7 @@ def _extract_raw_geometry(
 ) -> dict[str, np.ndarray]:
     cached: dict[str, dict[str, np.ndarray]] = {}
     if cache_path is not None and cache_path.is_file():
+        print(f"[Geom] Đọc cache hình học từ {cache_path} ...")
         loaded = torch.load(cache_path, map_location="cpu", weights_only=False)
         if int(loaded.get("num_windows", -1)) == num_windows:
             cached = loaded.get("clips", {})
@@ -338,8 +350,11 @@ def _extract_raw_geometry(
             output_facial_transformation_matrixes=True,
         )
         landmarker = vision.FaceLandmarker.create_from_options(opts)
+        det_frames = 0
+        tot_frames = 0
         try:
-            for cid in tqdm(missing_ids, desc="MediaPipe 3-ROI + Head/Eye"):
+            pbar = tqdm(missing_ids, desc="MediaPipe 3-ROI + Head/Eye")
+            for cid in pbar:
                 frames = _read_npz_frames(faces_dir / f"{cid}.npz")
                 T_f, H, W, _ = frames.shape
                 f_per_w = max(T_f // num_windows, 1)
@@ -423,19 +438,32 @@ def _extract_raw_geometry(
                     "miss": w_miss,
                     "valid": w_valid,
                 }
+                det_frames += int(det_seq.sum())
+                tot_frames += int(T_f)
+                pbar.set_postfix(det=f"{100.0 * det_frames / max(tot_frames, 1):.1f}%")
         finally:
             landmarker.close()
 
         if cache_path is not None:
             cache_path.parent.mkdir(parents=True, exist_ok=True)
+            print(f"[Geom] Lưu cache hình học ra {cache_path} ...")
             torch.save({"num_windows": num_windows, "clips": cached}, cache_path)
 
+    stat_list, dyn_list, mag_list, miss_list, valid_list = [], [], [], [], []
+    for cid in tqdm(clip_ids, desc="Tổng hợp tensor hình học", leave=False):
+        item = cached[cid]
+        stat_list.append(item["stat"])
+        dyn_list.append(item["dyn"])
+        mag_list.append(item["mag"])
+        miss_list.append(item["miss"])
+        valid_list.append(item["valid"])
+
     return {
-        "stat": np.stack([cached[cid]["stat"] for cid in clip_ids], axis=0),
-        "dyn": np.stack([cached[cid]["dyn"] for cid in clip_ids], axis=0),
-        "mag": np.stack([cached[cid]["mag"] for cid in clip_ids], axis=0),
-        "miss": np.stack([cached[cid]["miss"] for cid in clip_ids], axis=0),
-        "valid": np.stack([cached[cid]["valid"] for cid in clip_ids], axis=0),
+        "stat": np.stack(stat_list, axis=0),
+        "dyn": np.stack(dyn_list, axis=0),
+        "mag": np.stack(mag_list, axis=0),
+        "miss": np.stack(miss_list, axis=0),
+        "valid": np.stack(valid_list, axis=0),
     }
 
 
@@ -478,239 +506,261 @@ def main(argv: list[str] | None = None) -> None:
     args = ap.parse_args(argv)
 
     device = _select_device(args.device)
-    df, split_tag = _load_split_df(args.faces_root, args.protocol, args.fold)
-    df = _stratified_cap(df, args.max_clips)
+    stage_bar = tqdm(total=9, desc="Tổng tiến trình Trích xuất Tầng 1")
+    try:
+        stage_bar.set_postfix_str("1/9 Đọc split & quét faces_npz")
+        df, split_tag = _load_split_df(args.faces_root, args.protocol, args.fold)
+        df = _stratified_cap(df, args.max_clips)
 
-    out_split_dir = args.out_dir / split_tag
-    out_split_dir.mkdir(parents=True, exist_ok=True)
+        out_split_dir = args.out_dir / split_tag
+        out_split_dir.mkdir(parents=True, exist_ok=True)
 
-    clip_ids = df["clip_id"].astype(str).tolist()
-    splits = df["split"].astype(str).to_numpy()
-    labels = df["label_id"].astype(int).to_numpy()
-    subjects = df["subject_id"].astype(str).to_numpy()
-    tr_mask = splits == "Train"
-    if not np.any(tr_mask):
-        raise RuntimeError("No Train clips found in split!")
+        clip_ids = df["clip_id"].astype(str).tolist()
+        splits = df["split"].astype(str).to_numpy()
+        labels = df["label_id"].astype(int).to_numpy()
+        subjects = df["subject_id"].astype(str).to_numpy()
+        tr_mask = splits == "Train"
+        if not np.any(tr_mask):
+            raise RuntimeError("No Train clips found in split!")
 
-    print(f"[Offline] Protocol={split_tag} | clips={len(df)} (Train={tr_mask.sum()}, Val={(splits=='Validation').sum()}, Test={(splits=='Test').sum()}) | ctx={'YES (Phuong an 2)' if args.ctx_faces_root else 'NO (Phuong an 1: face+near_face)'}")
+        print(f"[Offline] Protocol={split_tag} | clips={len(df)} (Train={tr_mask.sum()}, Val={(splits=='Validation').sum()}, Test={(splits=='Test').sum()}) | ctx={'YES (Phuong an 2)' if args.ctx_faces_root else 'NO (Phuong an 1: face+near_face)'}")
+        stage_bar.update(1)
 
-    # ---------------- STAGE 1A: TEXT CONCEPTS ----------------
-    cfg = json.loads(args.concepts_json.read_text(encoding="utf-8"))
-    allowed_scopes = {"face", "near_face", "upper_body"} if args.ctx_faces_root is not None else {"face", "near_face"}
+        # ---------------- STAGE 1A: TEXT CONCEPTS ----------------
+        cfg = json.loads(args.concepts_json.read_text(encoding="utf-8"))
+        allowed_scopes = {"face", "near_face", "upper_body"} if args.ctx_faces_root is not None else {"face", "near_face"}
 
-    pairs = [p for p in cfg["action_state_pairs"] if p.get("scope", "face") in allowed_scopes]
-    raw_singles = [
-        {**item, "group": "object_context"}
-        for item in cfg["object_context"]
-        if item.get("scope", "upper_body") in allowed_scopes
-    ] + [
-        {**item, "group": "action_state_single"}
-        for item in cfg["action_state_single"]
-        if item.get("scope", "face") in allowed_scopes
-    ]
+        pairs = [p for p in cfg["action_state_pairs"] if p.get("scope", "face") in allowed_scopes]
+        raw_singles = [
+            {**item, "group": "object_context"}
+            for item in cfg["object_context"]
+            if item.get("scope", "upper_body") in allowed_scopes
+        ] + [
+            {**item, "group": "action_state_single"}
+            for item in cfg["action_state_single"]
+            if item.get("scope", "face") in allowed_scopes
+        ]
 
-    clip_model, tokenize_fn = load_clip_backbone("ViT-B-32", "openai", device=device)
-    clip_model.eval()
-    for p in clip_model.parameters():
-        p.requires_grad = False
+        stage_bar.set_postfix_str("2/9 Tải CLIP ViT-B/32")
+        clip_model, tokenize_fn = load_clip_backbone("ViT-B-32", "openai", device=device)
+        clip_model.eval()
+        for p in clip_model.parameters():
+            p.requires_grad = False
+        stage_bar.update(1)
 
-    # Filter 1: MPNet + CLIP deduplication on bare phrases (no shared prompt prefix)
-    single_phrases = [s["phrase"] for s in raw_singles]
-    s_clip_emb = _encode_clip_texts(clip_model, tokenize_fn, single_phrases, device, with_prompt=False)
-    s_mpnet_emb = _encode_mpnet_texts(single_phrases, device) if args.dedup_encoder == "mpnet_clip" else None
-    kept_singles, dropped_dup = _dedup_singles(raw_singles, s_clip_emb, s_mpnet_emb, args.dup_threshold)
+        # Filter 1: MPNet + CLIP deduplication on bare phrases (no shared prompt prefix)
+        stage_bar.set_postfix_str("3/9 Lọc trùng nghĩa 1A (MPNet+CLIP)")
+        single_phrases = [s["phrase"] for s in raw_singles]
+        s_clip_emb = _encode_clip_texts(clip_model, tokenize_fn, single_phrases, device, with_prompt=False)
+        s_mpnet_emb = _encode_mpnet_texts(single_phrases, device) if args.dedup_encoder == "mpnet_clip" else None
+        kept_singles, dropped_dup = _dedup_singles(raw_singles, s_clip_emb, s_mpnet_emb, args.dup_threshold)
+        stage_bar.update(1)
 
-    # Encode video window features with frozen CLIP
-    vis_face = _extract_clip_window_embeddings(
-        clip_model, clip_ids, args.faces_root / "faces_npz", args.num_windows, device, args.batch_size, desc="CLIP Face Embeddings"
-    )
-    if args.ctx_faces_root is not None:
-        vis_ctx = _extract_clip_window_embeddings(
-            clip_model, clip_ids, args.ctx_faces_root / "faces_npz", args.num_windows, device, args.batch_size, desc="CLIP Upper-Body Embeddings"
+        # Encode video window features with frozen CLIP
+        stage_bar.set_postfix_str("4/9 Trích CLIP Embeddings")
+        vis_face = _extract_clip_window_embeddings(
+            clip_model, clip_ids, args.faces_root / "faces_npz", args.num_windows, device, args.batch_size, desc="CLIP Face Embeddings"
         )
-    else:
-        vis_ctx = vis_face
+        if args.ctx_faces_root is not None:
+            vis_ctx = _extract_clip_window_embeddings(
+                clip_model, clip_ids, args.ctx_faces_root / "faces_npz", args.num_windows, device, args.batch_size, desc="CLIP Upper-Body Embeddings"
+            )
+        else:
+            vis_ctx = vis_face
+        stage_bar.update(1)
 
-    # Score pairs: cos(c+) - cos(c-) on face view
-    pos_emb = _encode_clip_texts(clip_model, tokenize_fn, [p["positive"] for p in pairs], device)
-    neg_emb = _encode_clip_texts(clip_model, tokenize_fn, [p["negative"] for p in pairs], device)
-    s_pos = torch.einsum("ntd,cd->ntc", vis_face, pos_emb)
-    s_neg = torch.einsum("ntd,cd->ntc", vis_face, neg_emb)
-    s_pairs = (s_pos - s_neg).numpy()
-    pair_names = [f"{p['positive']} <-> {p['negative']}" for p in pairs]
+        # Score pairs: cos(c+) - cos(c-) on face view
+        stage_bar.set_postfix_str("5/9 Chấm điểm & lọc Activation/Submodular")
+        pos_emb = _encode_clip_texts(clip_model, tokenize_fn, [p["positive"] for p in pairs], device)
+        neg_emb = _encode_clip_texts(clip_model, tokenize_fn, [p["negative"] for p in pairs], device)
+        s_pos = torch.einsum("ntd,cd->ntc", vis_face, pos_emb)
+        s_neg = torch.einsum("ntd,cd->ntc", vis_face, neg_emb)
+        s_pairs = (s_pos - s_neg).numpy()
+        pair_names = [f"{p['positive']} <-> {p['negative']}" for p in pairs]
 
-    # Score surviving singles (routing upper_body items to vis_ctx, others to vis_face)
-    kept_emb = _encode_clip_texts(clip_model, tokenize_fn, [s["phrase"] for s in kept_singles], device)
-    s_single_list = []
-    for j, item in enumerate(kept_singles):
-        v = vis_ctx if item.get("scope") == "upper_body" else vis_face
-        s_single_list.append(torch.einsum("ntd,d->nt", v, kept_emb[j]).numpy())
-    s_singles = np.stack(s_single_list, axis=-1) if s_single_list else np.zeros((len(df), args.num_windows, 0), dtype=np.float32)
+        # Score surviving singles (routing upper_body items to vis_ctx, others to vis_face)
+        kept_emb = _encode_clip_texts(clip_model, tokenize_fn, [s["phrase"] for s in kept_singles], device)
+        s_single_list = []
+        for j, item in enumerate(tqdm(kept_singles, desc="Chấm điểm khái niệm Text đơn", leave=False)):
+            v = vis_ctx if item.get("scope") == "upper_body" else vis_face
+            s_single_list.append(torch.einsum("ntd,d->nt", v, kept_emb[j]).numpy())
+        s_singles = np.stack(s_single_list, axis=-1) if s_single_list else np.zeros((len(df), args.num_windows, 0), dtype=np.float32)
 
-    # Filter 2 (Train-only): Activation filter on singles/objects + Submodular audit
-    dropped_low_act: list[str] = []
-    keep_s_mask: list[int] = []
-    if s_singles.shape[-1] > 0:
-        tr_act_mean = s_singles[tr_mask].mean(axis=(0, 1))
-        for j, item in enumerate(kept_singles):
-            if float(tr_act_mean[j]) >= args.act_threshold:
-                keep_s_mask.append(j)
-            else:
-                dropped_low_act.append(f"{item['phrase']} (act={tr_act_mean[j]:.3f})")
-        if not keep_s_mask:
-            keep_s_mask = list(range(len(kept_singles)))
+        # Filter 2 (Train-only): Activation filter on singles/objects + Submodular audit
+        dropped_low_act: list[str] = []
+        keep_s_mask: list[int] = []
+        if s_singles.shape[-1] > 0:
+            tr_act_mean = s_singles[tr_mask].mean(axis=(0, 1))
+            for j, item in enumerate(kept_singles):
+                if float(tr_act_mean[j]) >= args.act_threshold:
+                    keep_s_mask.append(j)
+                else:
+                    dropped_low_act.append(f"{item['phrase']} (act={tr_act_mean[j]:.3f})")
+            if not keep_s_mask:
+                keep_s_mask = list(range(len(kept_singles)))
 
-    final_singles = [kept_singles[j] for j in keep_s_mask]
-    s_singles_final = s_singles[:, :, keep_s_mask] if keep_s_mask else s_singles[:, :, :0]
-    single_names = [item["phrase"] for item in final_singles]
+        final_singles = [kept_singles[j] for j in keep_s_mask]
+        s_singles_final = s_singles[:, :, keep_s_mask] if keep_s_mask else s_singles[:, :, :0]
+        single_names = [item["phrase"] for item in final_singles]
 
-    s_text_all = np.concatenate([s_pairs, s_singles_final], axis=-1).astype(np.float32)
-    text_names = pair_names + single_names
+        s_text_all = np.concatenate([s_pairs, s_singles_final], axis=-1).astype(np.float32)
+        text_names = pair_names + single_names
 
-    d_scores = _submodular_scores(s_text_all[tr_mask], labels[tr_mask])
-    text_mean = s_text_all[tr_mask].mean(axis=(0, 1)).astype(np.float32)
-    text_std = np.maximum(s_text_all[tr_mask].std(axis=(0, 1)), 1e-4).astype(np.float32)
+        d_scores = _submodular_scores(s_text_all[tr_mask], labels[tr_mask])
+        text_mean = s_text_all[tr_mask].mean(axis=(0, 1)).astype(np.float32)
+        text_std = np.maximum(s_text_all[tr_mask].std(axis=(0, 1)), 1e-4).astype(np.float32)
 
-    audit = {
-        "protocol": split_tag,
-        "ctx_enabled": args.ctx_faces_root is not None,
-        "counts": {
-            "pairs": len(pair_names),
-            "raw_singles": len(raw_singles),
-            "dropped_dup": len(dropped_dup),
-            "dropped_low_act": len(dropped_low_act),
-            "final_text_concepts": len(text_names),
-        },
-        "dropped_dup": dropped_dup,
-        "dropped_low_act": dropped_low_act,
-        "submodular_discriminability_top10": [
-            {"concept": text_names[i], "D": round(float(d_scores[i]), 4)}
-            for i in np.argsort(-d_scores)[:10]
-        ],
-    }
-    (out_split_dir / "concept_audit.json").write_text(json.dumps(audit, indent=2, ensure_ascii=False), encoding="utf-8")
+        audit = {
+            "protocol": split_tag,
+            "ctx_enabled": args.ctx_faces_root is not None,
+            "counts": {
+                "pairs": len(pair_names),
+                "raw_singles": len(raw_singles),
+                "dropped_dup": len(dropped_dup),
+                "dropped_low_act": len(dropped_low_act),
+                "final_text_concepts": len(text_names),
+            },
+            "dropped_dup": dropped_dup,
+            "dropped_low_act": dropped_low_act,
+            "submodular_discriminability_top10": [
+                {"concept": text_names[i], "D": round(float(d_scores[i]), 4)}
+                for i in np.argsort(-d_scores)[:10]
+            ],
+        }
+        (out_split_dir / "concept_audit.json").write_text(json.dumps(audit, indent=2, ensure_ascii=False), encoding="utf-8")
+        stage_bar.update(1)
 
-    # ---------------- STAGE 1B: GEOMETRIC / FINCH CONCEPTS ----------------
-    geom_cache_path = args.geom_cache if args.geom_cache is not None else (args.out_dir / "geom_raw_cache.pt")
-    raw_geom = _extract_raw_geometry(
-        clip_ids=clip_ids,
-        faces_dir=args.faces_root / "faces_npz",
-        num_windows=args.num_windows,
-        task_path=args.face_landmarker_task,
-        cache_path=geom_cache_path,
-    )
+        # ---------------- STAGE 1B: GEOMETRIC / FINCH CONCEPTS ----------------
+        stage_bar.set_postfix_str("6/9 MediaPipe 3-ROI + Head/Eye")
+        geom_cache_path = args.geom_cache if args.geom_cache is not None else (args.out_dir / "geom_raw_cache.pt")
+        raw_geom = _extract_raw_geometry(
+            clip_ids=clip_ids,
+            faces_dir=args.faces_root / "faces_npz",
+            num_windows=args.num_windows,
+            task_path=args.face_landmarker_task,
+            cache_path=geom_cache_path,
+        )
+        stage_bar.update(1)
 
-    N, T_w, _ = raw_geom["stat"].shape
-    valid_flat = raw_geom["valid"].reshape(-1)
-    tr_win_mask = np.repeat(tr_mask[:, None], T_w, axis=1).reshape(-1)
+        N, T_w, _ = raw_geom["stat"].shape
+        valid_flat = raw_geom["valid"].reshape(-1)
+        tr_win_mask = np.repeat(tr_mask[:, None], T_w, axis=1).reshape(-1)
 
-    # 1B-Static FINCH (fit strictly on Train valid windows)
-    stat_flat = raw_geom["stat"].reshape(-1, raw_geom["stat"].shape[-1])
-    stat_tr_idx = np.flatnonzero(valid_flat & tr_win_mask)
-    stat_mu = stat_flat[stat_tr_idx].mean(axis=0, keepdims=True)
-    stat_sd = np.maximum(stat_flat[stat_tr_idx].std(axis=0, keepdims=True), 1e-4)
-    stat_z = (stat_flat - stat_mu) / stat_sd
-    # Weight scalar head/eye cues (first 10 dims) higher relative to 184 ROI coords so pose+EAR stay sharp
-    stat_z[:, :10] *= 3.0
+        # 1B-Static FINCH (fit strictly on Train valid windows)
+        stage_bar.set_postfix_str("7/9 FINCH 1B-Static + Soft-Assign L1")
+        stat_flat = raw_geom["stat"].reshape(-1, raw_geom["stat"].shape[-1])
+        stat_tr_idx = np.flatnonzero(valid_flat & tr_win_mask)
+        stat_mu = stat_flat[stat_tr_idx].mean(axis=0, keepdims=True)
+        stat_sd = np.maximum(stat_flat[stat_tr_idx].std(axis=0, keepdims=True), 1e-4)
+        stat_z = (stat_flat - stat_mu) / stat_sd
+        # Weight scalar head/eye cues (first 10 dims) higher relative to 184 ROI coords so pose+EAR stay sharp
+        stat_z[:, :10] *= 3.0
 
-    parts_s, ks_s = finch_cluster(stat_z[stat_tr_idx], metric="cosine", desc="FINCH 1B-Static (Train)")
-    lbl_s, k_stat = select_partition(parts_s, ks_s, target_k=min(args.target_static_k, max(len(stat_tr_idx) // 3, 2)), min_k=2)
-    cent_s, med_s = compute_centroids_and_medoids(stat_z[stat_tr_idx], lbl_s, k_stat)
+        parts_s, ks_s = finch_cluster(stat_z[stat_tr_idx], metric="cosine", desc="FINCH 1B-Static (Train)")
+        lbl_s, k_stat = select_partition(parts_s, ks_s, target_k=min(args.target_static_k, max(len(stat_tr_idx) // 3, 2)), min_k=2)
+        cent_s, med_s = compute_centroids_and_medoids(stat_z[stat_tr_idx], lbl_s, k_stat, desc="Medoids 1B-Static")
 
-    probs_s_flat = np.zeros((N * T_w, k_stat), dtype=np.float32)
-    valid_all_idx = np.flatnonzero(valid_flat)
-    probs_s_valid, gamma_s = soft_assign_l1(stat_z[valid_all_idx], cent_s, metric="cosine")
-    probs_s_flat[valid_all_idx] = probs_s_valid
+        probs_s_flat = np.zeros((N * T_w, k_stat), dtype=np.float32)
+        valid_all_idx = np.flatnonzero(valid_flat)
+        probs_s_valid, gamma_s = soft_assign_l1(stat_z[valid_all_idx], cent_s, metric="cosine", desc="Soft-Assign 1B-Static")
+        probs_s_flat[valid_all_idx] = probs_s_valid
+        stage_bar.update(1)
 
-    # 1B-Dynamic FINCH (fit strictly on Train moving windows)
-    dyn_flat = raw_geom["dyn"].reshape(-1, raw_geom["dyn"].shape[-1])
-    mag_flat = raw_geom["mag"].reshape(-1)
-    tau_dyn = float(np.percentile(mag_flat[stat_tr_idx], 25)) if len(stat_tr_idx) > 0 else 0.0
-    dyn_valid_flat = valid_flat & (mag_flat > tau_dyn)
-    dyn_tr_idx = np.flatnonzero(dyn_valid_flat & tr_win_mask)
-    if len(dyn_tr_idx) < 4:
-        dyn_valid_flat = valid_flat
-        dyn_tr_idx = stat_tr_idx
+        # 1B-Dynamic FINCH (fit strictly on Train moving windows)
+        stage_bar.set_postfix_str("8/9 FINCH 1B-Dynamic + Soft-Assign L1")
+        dyn_flat = raw_geom["dyn"].reshape(-1, raw_geom["dyn"].shape[-1])
+        mag_flat = raw_geom["mag"].reshape(-1)
+        tau_dyn = float(np.percentile(mag_flat[stat_tr_idx], 25)) if len(stat_tr_idx) > 0 else 0.0
+        dyn_valid_flat = valid_flat & (mag_flat > tau_dyn)
+        dyn_tr_idx = np.flatnonzero(dyn_valid_flat & tr_win_mask)
+        if len(dyn_tr_idx) < 4:
+            dyn_valid_flat = valid_flat
+            dyn_tr_idx = stat_tr_idx
 
-    dyn_mu = dyn_flat[dyn_tr_idx].mean(axis=0, keepdims=True)
-    dyn_sd = np.maximum(dyn_flat[dyn_tr_idx].std(axis=0, keepdims=True), 1e-4)
-    dyn_z = (dyn_flat - dyn_mu) / dyn_sd
-    dyn_z[:, :5] *= 3.0
+        dyn_mu = dyn_flat[dyn_tr_idx].mean(axis=0, keepdims=True)
+        dyn_sd = np.maximum(dyn_flat[dyn_tr_idx].std(axis=0, keepdims=True), 1e-4)
+        dyn_z = (dyn_flat - dyn_mu) / dyn_sd
+        dyn_z[:, :5] *= 3.0
 
-    parts_d, ks_d = finch_cluster(dyn_z[dyn_tr_idx], metric="cosine", desc="FINCH 1B-Dynamic (Train)")
-    lbl_d, k_dyn = select_partition(parts_d, ks_d, target_k=min(args.target_dynamic_k, max(len(dyn_tr_idx) // 3, 2)), min_k=2)
-    cent_d, med_d = compute_centroids_and_medoids(dyn_z[dyn_tr_idx], lbl_d, k_dyn)
+        parts_d, ks_d = finch_cluster(dyn_z[dyn_tr_idx], metric="cosine", desc="FINCH 1B-Dynamic (Train)")
+        lbl_d, k_dyn = select_partition(parts_d, ks_d, target_k=min(args.target_dynamic_k, max(len(dyn_tr_idx) // 3, 2)), min_k=2)
+        cent_d, med_d = compute_centroids_and_medoids(dyn_z[dyn_tr_idx], lbl_d, k_dyn, desc="Medoids 1B-Dynamic")
 
-    probs_d_flat = np.zeros((N * T_w, k_dyn), dtype=np.float32)
-    dyn_all_idx = np.flatnonzero(dyn_valid_flat)
-    probs_d_valid, gamma_d = soft_assign_l1(dyn_z[dyn_all_idx], cent_d, metric="cosine")
-    probs_d_flat[dyn_all_idx] = probs_d_valid
+        probs_d_flat = np.zeros((N * T_w, k_dyn), dtype=np.float32)
+        dyn_all_idx = np.flatnonzero(dyn_valid_flat)
+        probs_d_valid, gamma_d = soft_assign_l1(dyn_z[dyn_all_idx], cent_d, metric="cosine", desc="Soft-Assign 1B-Dynamic")
+        probs_d_flat[dyn_all_idx] = probs_d_valid
+        stage_bar.update(1)
 
-    c_geo_all = np.concatenate([probs_s_flat.reshape(N, T_w, k_stat), probs_d_flat.reshape(N, T_w, k_dyn)], axis=-1).astype(np.float32)
-    geo_names = [
-        _describe_geo_cluster(stat_flat[stat_tr_idx[med_s[k]]], is_dyn=False, idx=k) for k in range(k_stat)
-    ] + [
-        _describe_geo_cluster(np.zeros(5), is_dyn=True, idx=k) for k in range(k_dyn)
-    ]
+        stage_bar.set_postfix_str("9/9 Lưu offline_concepts.pt & audit")
+        c_geo_all = np.concatenate([probs_s_flat.reshape(N, T_w, k_stat), probs_d_flat.reshape(N, T_w, k_dyn)], axis=-1).astype(np.float32)
+        geo_names = [
+            _describe_geo_cluster(stat_flat[stat_tr_idx[med_s[k]]], is_dyn=False, idx=k) for k in range(k_stat)
+        ] + [
+            _describe_geo_cluster(np.zeros(5), is_dyn=True, idx=k) for k in range(k_dyn)
+        ]
 
-    medoid_summary = {
-        "k_static": k_stat,
-        "k_dynamic": k_dyn,
-        "tau_dyn": round(tau_dyn, 4),
-        "static_medoids": [
-            {
-                "name": geo_names[k],
-                "clip_id": clip_ids[int(stat_tr_idx[med_s[k]] // T_w)],
-                "window": int(stat_tr_idx[med_s[k]] % T_w),
-                "yaw": round(float(stat_flat[stat_tr_idx[med_s[k]], 0]), 2),
-                "pitch": round(float(stat_flat[stat_tr_idx[med_s[k]], 1]), 2),
-                "ear": round(float(stat_flat[stat_tr_idx[med_s[k]], 3]), 3),
-                "mar": round(float(stat_flat[stat_tr_idx[med_s[k]], 4]), 3),
-            }
-            for k in range(k_stat)
-        ],
-        "dynamic_medoids": [
-            {
-                "name": geo_names[k_stat + k],
-                "clip_id": clip_ids[int(dyn_tr_idx[med_d[k]] // T_w)],
-                "window": int(dyn_tr_idx[med_d[k]] % T_w),
-                "mag": round(float(mag_flat[dyn_tr_idx[med_d[k]]]), 3),
-            }
-            for k in range(k_dyn)
-        ],
-    }
-    (out_split_dir / "medoids_summary.json").write_text(json.dumps(medoid_summary, indent=2, ensure_ascii=False), encoding="utf-8")
+        medoid_summary = {
+            "k_static": k_stat,
+            "k_dynamic": k_dyn,
+            "tau_dyn": round(tau_dyn, 4),
+            "static_medoids": [
+                {
+                    "name": geo_names[k],
+                    "clip_id": clip_ids[int(stat_tr_idx[med_s[k]] // T_w)],
+                    "window": int(stat_tr_idx[med_s[k]] % T_w),
+                    "yaw": round(float(stat_flat[stat_tr_idx[med_s[k]], 0]), 2),
+                    "pitch": round(float(stat_flat[stat_tr_idx[med_s[k]], 1]), 2),
+                    "ear": round(float(stat_flat[stat_tr_idx[med_s[k]], 3]), 3),
+                    "mar": round(float(stat_flat[stat_tr_idx[med_s[k]], 4]), 3),
+                }
+                for k in range(k_stat)
+            ],
+            "dynamic_medoids": [
+                {
+                    "name": geo_names[k_stat + k],
+                    "clip_id": clip_ids[int(dyn_tr_idx[med_d[k]] // T_w)],
+                    "window": int(dyn_tr_idx[med_d[k]] % T_w),
+                    "mag": round(float(mag_flat[dyn_tr_idx[med_d[k]]]), 3),
+                }
+                for k in range(k_dyn)
+            ],
+        }
+        (out_split_dir / "medoids_summary.json").write_text(json.dumps(medoid_summary, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    geo_mean = c_geo_all[tr_mask].mean(axis=(0, 1)).astype(np.float32)
-    geo_std = np.maximum(c_geo_all[tr_mask].std(axis=(0, 1)), 1e-4).astype(np.float32)
+        geo_mean = c_geo_all[tr_mask].mean(axis=(0, 1)).astype(np.float32)
+        geo_std = np.maximum(c_geo_all[tr_mask].std(axis=(0, 1)), 1e-4).astype(np.float32)
 
-    bundle = {
-        "protocol": split_tag,
-        "num_windows": args.num_windows,
-        "clip_ids": clip_ids,
-        "splits": splits.tolist(),
-        "labels": labels.tolist(),
-        "subjects": subjects.tolist(),
-        "S_text": torch.from_numpy(s_text_all),
-        "C_geo": torch.from_numpy(c_geo_all),
-        "R_miss": torch.from_numpy(raw_geom["miss"].astype(np.float32)),
-        "concept_names_text": text_names,
-        "concept_names_geo": geo_names,
-        "text_mean": torch.from_numpy(text_mean),
-        "text_std": torch.from_numpy(text_std),
-        "geo_mean": torch.from_numpy(geo_mean),
-        "geo_std": torch.from_numpy(geo_std),
-        "geo_static_k": k_stat,
-        "geo_dynamic_k": k_dyn,
-        "gamma_static": gamma_s,
-        "gamma_dynamic": gamma_d,
-    }
-    out_pt = out_split_dir / "offline_concepts.pt"
-    torch.save(bundle, out_pt)
-    print(
-        f"[Saved] {out_pt} | C_text={len(text_names)} (pairs={len(pair_names)}, singles={len(single_names)}) | "
-        f"C_geo={len(geo_names)} (stat={k_stat}, dyn={k_dyn})"
-    )
+        bundle = {
+            "protocol": split_tag,
+            "num_windows": args.num_windows,
+            "clip_ids": clip_ids,
+            "splits": splits.tolist(),
+            "labels": labels.tolist(),
+            "subjects": subjects.tolist(),
+            "S_text": torch.from_numpy(s_text_all),
+            "C_geo": torch.from_numpy(c_geo_all),
+            "R_miss": torch.from_numpy(raw_geom["miss"].astype(np.float32)),
+            "concept_names_text": text_names,
+            "concept_names_geo": geo_names,
+            "text_mean": torch.from_numpy(text_mean),
+            "text_std": torch.from_numpy(text_std),
+            "geo_mean": torch.from_numpy(geo_mean),
+            "geo_std": torch.from_numpy(geo_std),
+            "geo_static_k": k_stat,
+            "geo_dynamic_k": k_dyn,
+            "gamma_static": gamma_s,
+            "gamma_dynamic": gamma_d,
+        }
+        out_pt = out_split_dir / "offline_concepts.pt"
+        torch.save(bundle, out_pt)
+        stage_bar.update(1)
+        print(
+            f"[Saved] {out_pt} | C_text={len(text_names)} (pairs={len(pair_names)}, singles={len(single_names)}) | "
+            f"C_geo={len(geo_names)} (stat={k_stat}, dyn={k_dyn})"
+        )
+    finally:
+        stage_bar.close()
 
 
 if __name__ == "__main__":

@@ -75,10 +75,12 @@ def main(argv: list[str] | None = None) -> None:
 
     cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
     ok_cnt = 0
-    for row in tqdm(df.itertuples(index=False), total=len(df), desc="Trích crop thân trên (1.8x)"):
+    pbar = tqdm(df.itertuples(index=False), total=len(df), desc="Trích crop thân trên (1.8x)")
+    for row in pbar:
         out_p = out_npz_dir / f"{row.clip_id}.npz"
         if out_p.is_file():
             ok_cnt += 1
+            pbar.set_postfix(ok=ok_cnt)
             continue
         rel_split = getattr(row, "official_split", "Train")
         vpath = args.video_root / rel_split / row.chunk
@@ -107,6 +109,7 @@ def main(argv: list[str] | None = None) -> None:
 
         np.savez_compressed(out_p, view_0_jpg=np.array(jpg_blobs, dtype=object), format="jpg")
         ok_cnt += 1
+        pbar.set_postfix(ok=ok_cnt)
     print(f"Done: {ok_cnt}/{len(df)} upper-body clips saved under {out_npz_dir}")
 
 

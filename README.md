@@ -52,6 +52,55 @@ engageclip-concept/
 pip install -r requirements.txt
 ```
 
+### Chạy nhanh trên Kaggle Notebook (khuyên dùng — hiện thanh tiến trình HTML)
+```python
+!git -C /kaggle/working/EngageClip-Concept pull || git clone https://github.com/mngoc3110/EngageClip-Concept.git /kaggle/working/EngageClip-Concept
+
+import importlib, sys
+from pathlib import Path
+
+REPO = Path("/kaggle/working/EngageClip-Concept")
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+CANDIDATES = [
+    Path("/kaggle/input/datasets/mngochocsupham/engageclip-baseline/engageclip_faces"),
+    Path("/kaggle/input/engageclip-baseline/engageclip_faces"),
+    Path("/kaggle/input/engageclip-faces"),
+]
+FACES_ROOT = next((p for p in CANDIDATES if (p / "splits/official_94_11_28.csv").is_file()), None)
+if FACES_ROOT is None:
+    hit = next(Path("/kaggle/input").rglob("official_94_11_28.csv"), None)
+    assert hit is not None, "Không tìm thấy splits/official_94_11_28.csv trong /kaggle/input!"
+    FACES_ROOT = hit.parent.parent
+
+CACHE_DIR = Path("/kaggle/working/concept_cache")
+from scripts import finch, extract_offline_concepts, sanity_check_tier1, train_engageclip_concept
+for m in (finch, extract_offline_concepts, sanity_check_tier1, train_engageclip_concept):
+    importlib.reload(m)
+
+extract_offline_concepts.main([
+    "--faces-root", str(FACES_ROOT),
+    "--concepts-json", str(REPO / "configs/concepts_v2_structured.json"),
+    "--protocol", "official",
+    "--out-dir", str(CACHE_DIR),
+    "--geom-cache", str(CACHE_DIR / "geom_raw_cache.pt"),
+])
+sanity_check_tier1.main([
+    "--concepts-cache", str(CACHE_DIR / "official/offline_concepts.pt"),
+    "--out-json", str(CACHE_DIR / "official/tier1_probe.json"),
+])
+train_engageclip_concept.main([
+    "--faces-root", str(FACES_ROOT),
+    "--concepts-cache", str(CACHE_DIR),
+    "--out-dir", "/kaggle/working/runs_official_rgb",
+    "--protocol", "official",
+    "--seeds", "42", "123", "2024",
+    "--mode", "rgb", "--vit-mode", "frozen",
+    "--batch-size", "8", "--grad-accum", "4", "--amp", "--resume",
+])
+```
+
 ### Bước 1: Tạo cache khái niệm ngoại tuyến (chỉ fit lọc và FINCH trên Train)
 ```bash
 python scripts/extract_offline_concepts.py \
