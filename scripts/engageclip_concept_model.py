@@ -89,6 +89,8 @@ class DisentangledConceptBottleneck(nn.Module):
         self.register_buffer("text_std", torch.ones(max(self.num_text, 1)))
         self.register_buffer("geo_mean", torch.zeros(max(self.num_geo, 1)))
         self.register_buffer("geo_std", torch.ones(max(self.num_geo, 1)))
+        self.register_buffer("pose_mean", torch.zeros(max(self.num_pose_aux, 1)))
+        self.register_buffer("pose_std", torch.ones(max(self.num_pose_aux, 1)))
 
         if self.proj_text is not None:
             nn.init.trunc_normal_(self.proj_text.weight, std=0.02)
@@ -111,6 +113,12 @@ class DisentangledConceptBottleneck(nn.Module):
         if self.num_geo > 0:
             self.geo_mean.copy_(mean.to(self.geo_mean.device, dtype=self.geo_mean.dtype))
             self.geo_std.copy_(std.clamp_min(1e-4).to(self.geo_std.device, dtype=self.geo_std.dtype))
+
+    @torch.no_grad()
+    def set_pose_stats(self, mean: torch.Tensor, std: torch.Tensor) -> None:
+        if self.num_pose_aux > 0:
+            self.pose_mean.copy_(mean.to(self.pose_mean.device, dtype=self.pose_mean.dtype))
+            self.pose_std.copy_(std.clamp_min(1e-4).to(self.pose_std.device, dtype=self.pose_std.dtype))
 
     def forward(self, x_vis: torch.Tensor) -> dict[str, torch.Tensor | None]:
         # x_vis: (B, T, D) -> L2-normalize to CLIP unit-sphere before concept projections
@@ -179,17 +187,22 @@ class MoTIFTemporalHead(nn.Module):
         init_tau: float = 1.0,
         learn_tau: bool = True,
         split_idx: int | None = None,
+        num_pose: int = 0,
     ) -> None:
         super().__init__()
         self.num_concepts = int(num_concepts)
         self.num_classes = int(num_classes)
-        self.split_idx = int(split_idx) if (split_idx is not None and 0 < int(split_idx) < self.num_concepts) else None
+        # Optional trailing block of continuous `[Pose]` concepts (yaw, pitch, roll, EAR, MAR)
+        self.num_pose = int(num_pose) if 0 < int(num_pose) < self.num_concepts else 0
+        self.pose_start = self.num_concepts - self.num_pose
+        self.split_idx = int(split_idx) if (split_idx is not None and 0 < int(split_idx) < self.pose_start) else None
         if self.split_idx is not None:
             self.log_gate_text = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
             self.log_gate_geo = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
         else:
             self.log_gate_text = None
             self.log_gate_geo = None
+        self.log_gate_pose = nn.Parameter(torch.tensor(0.0, dtype=torch.float32)) if self.num_pose > 0 else None
         self.attn = DiagonalTemporalAttention(self.num_concepts)
         self.gamma = nn.Parameter(torch.ones(1, 1, self.num_concepts))
         self.delta = nn.Parameter(torch.zeros(1, 1, self.num_concepts))
@@ -211,6 +224,11 @@ class MoTIFTemporalHead(nn.Module):
             float(self.log_gate_geo.exp().clamp(0.2, 3.0).item()),
         )
 
+    def pose_gate(self) -> float | None:
+        if self.log_gate_pose is None:
+            return None
+        return float(self.log_gate_pose.exp().clamp(0.2, 3.0).item())
+
     def forward(self, x: torch.Tensor, mask: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
         # x: (B, T, C)
         B, T, _ = x.shape
@@ -220,7 +238,10 @@ class MoTIFTemporalHead(nn.Module):
         if self.split_idx is not None and self.log_gate_text is not None and self.log_gate_geo is not None:
             g_t = self.log_gate_text.exp().clamp(0.2, 3.0).to(dtype=x.dtype)
             g_g = self.log_gate_geo.exp().clamp(0.2, 3.0).to(dtype=x.dtype)
-            x = torch.cat([x[..., : self.split_idx] * g_t, x[..., self.split_idx :] * g_g], dim=-1)
+            x = torch.cat([x[..., : self.split_idx] * g_t, x[..., self.split_idx : self.pose_start] * g_g, x[..., self.pose_start :]], dim=-1)
+        if self.log_gate_pose is not None:
+            g_p = self.log_gate_pose.exp().clamp(0.2, 3.0).to(dtype=x.dtype)
+            x = torch.cat([x[..., : self.pose_start], x[..., self.pose_start :] * g_p], dim=-1)
 
         h, attn = self.attn(x, mask=mask)
         z = F.softplus(self.gamma * h + self.delta) * mask.unsqueeze(-1)  # (B, T, C) >= 0
@@ -277,6 +298,8 @@ class EngageCLIPConceptConfig:
     mode: str = "rgb"             # "rgb" | "hybrid" | "text_only" | "geo_only"
     init_tau: float = 1.0
     learn_tau: bool = True
+    motif_pose: bool = False      # append 5 continuous `[Pose]` concepts (RGB-predicted yaw/pitch/roll/EAR/MAR) to MoTIF
+    num_pose: int = 5
 
 
 class EngageCLIPConceptModel(nn.Module):
@@ -302,12 +325,15 @@ class EngageCLIPConceptModel(nn.Module):
             c_total = cfg.num_text + cfg.num_geo
             split_idx = cfg.num_text if (cfg.num_text > 0 and cfg.num_geo > 0) else None
 
+        self.use_motif_pose = bool(cfg.motif_pose) and cfg.num_pose > 0
+        n_pose = int(cfg.num_pose) if self.use_motif_pose else 0
         self.motif_head = MoTIFTemporalHead(
-            num_concepts=c_total,
+            num_concepts=c_total + n_pose,
             num_classes=cfg.num_classes,
             init_tau=cfg.init_tau,
             learn_tau=cfg.learn_tau,
             split_idx=split_idx,
+            num_pose=n_pose,
         )
 
     def _assemble_concept_sequence(
@@ -330,6 +356,11 @@ class EngageCLIPConceptModel(nn.Module):
                 assert g_src is not None
             g_norm = (g_src - self.bottleneck.geo_mean) / self.bottleneck.geo_std
             parts.append(g_norm)
+
+        if self.use_motif_pose:
+            p_raw = bn_out["pose_aux"]
+            assert p_raw is not None
+            parts.append((p_raw - self.bottleneck.pose_mean) / self.bottleneck.pose_std)
 
         return torch.cat(parts, dim=-1)
 
@@ -356,7 +387,14 @@ class EngageCLIPConceptModel(nn.Module):
         return out
 
     def set_stage(self, stage: int) -> None:
-        """Toggle trainable parameters cleanly between Stage 1 (Bottleneck) and Stage 2 (MoTIF)."""
+        """Toggle trainable params: Stage 1 (Visual+Bottleneck), Stage 2 (MoTIF only), Stage 3 (Joint: all)."""
+        if stage == 3:
+            self.visual_branch.apply_vit_freeze_policy()
+            for p in self.bottleneck.parameters():
+                p.requires_grad = True
+            for p in self.motif_head.parameters():
+                p.requires_grad = True
+            return
         if stage == 1:
             self.visual_branch.apply_vit_freeze_policy()
             for p in self.bottleneck.parameters():
@@ -371,7 +409,7 @@ class EngageCLIPConceptModel(nn.Module):
             for p in self.motif_head.parameters():
                 p.requires_grad = True
         else:
-            raise ValueError(f"stage must be 1 or 2, got {stage}")
+            raise ValueError(f"stage must be 1, 2 or 3, got {stage}")
 
     def _is_vit_param(self, target_p: nn.Parameter) -> bool:
         for vp in self.visual_branch.visual.parameters():
@@ -399,6 +437,22 @@ class EngageCLIPConceptModel(nn.Module):
             groups.append({"params": proj_wd, "lr": lr_proj, "base_lr": lr_proj, "weight_decay": min(weight_decay, 1e-4), "group": "proj_wd"})
         if proj_nowd:
             groups.append({"params": proj_nowd, "lr": lr_proj, "base_lr": lr_proj, "weight_decay": 0.0, "group": "proj_nowd"})
+        return groups
+
+    def get_stage3_param_groups(
+        self,
+        lr_vision: float = 5e-6,
+        lr_temporal: float = 5e-5,
+        lr_prompts: float = 1e-4,
+        lr_proj: float = 5e-4,
+        lr_motif: float = 1e-3,
+        weight_decay: float = 1e-2,
+    ) -> list[dict[str, Any]]:
+        """Joint CBM fine-tuning groups (Visual + Bottleneck + MoTIF) with smaller learning rates."""
+        groups = self.get_stage1_param_groups(
+            lr_vision=lr_vision, lr_temporal=lr_temporal, lr_prompts=lr_prompts, lr_proj=lr_proj, weight_decay=weight_decay
+        )
+        groups.extend(self.get_stage2_param_groups(lr_motif=lr_motif))
         return groups
 
     def get_stage2_param_groups(self, lr_motif: float = 5e-3, weight_decay: float = 1e-4) -> list[dict[str, Any]]:

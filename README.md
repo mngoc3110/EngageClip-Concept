@@ -29,6 +29,7 @@ engageclip-concept/
 ├── configs/
 │   └── concepts_v2_structured.json      # Từ điển Text Concept v2 (52 cụm sạch, ≤ 23 ký tự)
 ├── docs/
+│   ├── EXPERIMENTS_LOG.md               # Nhật ký tổng hợp toàn bộ phiên bản v1 → v4 & kết quả báo cáo
 │   ├── engageclip_concept_block_archify.png
 │   └── engageclip_concept_block_archify.svg
 ├── scripts/
@@ -122,8 +123,9 @@ python scripts/sanity_check_tier1.py \
   --out-json ./cache/official/tier1_probe.json
 ```
 
-### Bước 3: Huấn luyện 2 giai đoạn (`Stage 1` Bottleneck → `Stage 2` MoTIF)
+### Bước 3: Huấn luyện 2 giai đoạn (`Sequential CBM`) hoặc 3 giai đoạn (`Joint CBM` — v4)
 ```bash
+# Sequential CBM (v2/v3: Stage 1 -> Stage 2)
 python scripts/train_engageclip_concept.py \
   --faces-root /path/to/engageclip_faces \
   --concepts-cache ./cache \
@@ -132,7 +134,21 @@ python scripts/train_engageclip_concept.py \
   --mode rgb --vit-mode frozen \
   --stage1-epochs 12 --stage2-epochs 30 \
   --batch-size 8 --grad-accum 4 --amp --resume
+
+# Joint CBM + 5 khái niệm [Pose] liên tục (v4: nạp thẳng stage1_best.pt từ v3 -> Stage 2 -> Stage 3)
+python scripts/train_engageclip_concept.py \
+  --faces-root /path/to/engageclip_faces \
+  --concepts-cache ./cv5_cache \
+  --init-stage1-from ./runs_cv5_f01 ./runs_cv5_f234 \
+  --out-dir ./runs_cv5_v4_joint \
+  --protocol cv5 --folds 0 --seeds 42 \
+  --mode rgb --vit-mode last4 --motif-pose \
+  --stage1-epochs 10 --stage2-epochs 30 --stage3-epochs 8 --alpha-concept 0.5 \
+  --batch-size 8 --grad-accum 4 --no-dual-train-views --amp --resume \
+  --version-tag v4_joint_cbm_pose
 ```
+
+Toàn bộ lịch sử thay đổi và kết quả đối chiếu từ `v1` → `v4` được lưu đầy đủ tại [docs/EXPERIMENTS_LOG.md](docs/EXPERIMENTS_LOG.md).
 
 Chuyển `--mode` để chạy đầy đủ bộ ablation:
 - `rgb`: Suy luận thuần RGB qua `(W_text, W_geo)` — so sánh 1-v-1 với EngageCLIP gốc.

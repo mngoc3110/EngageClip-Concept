@@ -319,12 +319,15 @@ def _fit_stage1_scale_stats(
     model.eval()
     t_list: list[torch.Tensor] = []
     g_list: list[torch.Tensor] = []
+    p_list: list[torch.Tensor] = []
     for batch in tqdm(loader, desc="Đồng bộ thang đo Stage 1 → Stage 2", leave=False):
         frames = batch["frames"].to(device, non_blocking=True)
         with torch.amp.autocast("cuda", enabled=use_amp and device.type == "cuda"):
             out = model(frames, run_stage2=False)
         if out["text_raw"] is not None:
             t_list.append(out["text_raw"].detach().float().cpu())
+        if out.get("pose_aux") is not None:
+            p_list.append(out["pose_aux"].detach().float().cpu())
         if model.cfg.mode == "hybrid":
             g_list.append(batch["c_geo"].float().cpu())
         elif out["geo_probs"] is not None:
@@ -336,6 +339,9 @@ def _fit_stage1_scale_stats(
     if g_list:
         gall = torch.cat(g_list, dim=0)
         model.bottleneck.set_geo_stats(gall.mean(dim=(0, 1)), gall.std(dim=(0, 1), unbiased=False))
+    if p_list:
+        pall = torch.cat(p_list, dim=0)
+        model.bottleneck.set_pose_stats(pall.mean(dim=(0, 1)), pall.std(dim=(0, 1), unbiased=False))
 
 
 def _append_eval_details(
@@ -536,14 +542,126 @@ def _resolve_cache_path(cache_arg: Path, split_tag: str) -> Path:
     raise FileNotFoundError(f"Could not find offline_concepts.pt under {cache_arg} (for {split_tag}).")
 
 
-def _active_concept_names(bundle: dict[str, Any], mode: str) -> list[str]:
+POSE_CONCEPT_NAMES = (
+    "[Pose] head_yaw (quay đầu ngang)",
+    "[Pose] head_pitch (cúi/ngẩng đầu)",
+    "[Pose] head_roll (nghiêng đầu)",
+    "[Pose] eye_openness EAR (độ mở mắt)",
+    "[Pose] mouth_openness MAR (độ mở miệng)",
+)
+
+
+def _active_concept_names(bundle: dict[str, Any], mode: str, motif_pose: bool = False) -> list[str]:
     t_names = [f"[Text] {n}" for n in bundle["concept_names_text"]]
     g_names = [f"[Geo] {n}" for n in bundle["concept_names_geo"]]
+    p_names = list(POSE_CONCEPT_NAMES) if motif_pose else []
     if mode == "text_only":
-        return t_names
+        return t_names + p_names
     if mode == "geo_only":
-        return g_names
-    return t_names + g_names
+        return g_names + p_names
+    return t_names + g_names + p_names
+
+
+def _resolve_init_stage1(roots: list[Path] | None, split_tag: str, seed: int) -> Path | None:
+    """Find a previously trained `stage1_best.pt` for `split_tag` (direct file, exact seed, or recursive glob)."""
+    if not roots:
+        return None
+    for r in roots:
+        p = Path(r)
+        if p.is_file():
+            return p
+        cand = p / split_tag / f"seed_{seed}" / "stage1_best.pt"
+        if cand.is_file():
+            return cand
+    for r in roots:
+        p = Path(r)
+        if p.is_dir():
+            hits = sorted(p.glob(f"**/{split_tag}/seed_*/stage1_best.pt"))
+            if hits:
+                return hits[0]
+    return None
+
+
+def _joint_concept_losses(
+    model: EngageCLIPConceptModel,
+    out: dict[str, Any],
+    s_text: torch.Tensor,
+    c_geo: torch.Tensor,
+    pose_eye: torch.Tensor,
+    pose_valid: torch.Tensor,
+    args: argparse.Namespace,
+    has_pose_aux: bool,
+) -> dict[str, torch.Tensor]:
+    """Concept-anchoring losses shared by Stage 1 and Stage 3 (Joint CBM)."""
+    dev = s_text.device
+    zero = torch.tensor(0.0, device=dev)
+    use_txt = args.mode in ("rgb", "hybrid", "text_only") and out["text_raw"] is not None
+    use_geo = args.mode in ("rgb", "geo_only") and out["geo_logits"] is not None
+    l_txt = cosine_cubed_loss(out["text_raw"], s_text) if use_txt else zero
+    l_geo = soft_bce_loss(out["geo_logits"], c_geo) if use_geo else zero
+    l_geo_cos = cosine_cubed_loss(out["geo_logits"], c_geo) if (use_geo and args.lambda_geo_cos > 0) else zero
+    l_pose = (
+        masked_smooth_l1_loss(out["pose_aux"], pose_eye, pose_valid)
+        if (has_pose_aux and use_geo and args.lambda_pose > 0 and out["pose_aux"] is not None)
+        else zero
+    )
+    l_ort = model.bottleneck.ortho_loss() if args.mode == "rgb" else zero
+    l_concept = l_txt + args.lambda_geo * l_geo + args.lambda_geo_cos * l_geo_cos + args.lambda_pose * l_pose
+    return {"l_txt": l_txt, "l_geo": l_geo, "l_geo_cos": l_geo_cos, "l_pose": l_pose, "l_ort": l_ort, "l_concept": l_concept}
+
+
+@torch.no_grad()
+def _eval_joint(
+    model: EngageCLIPConceptModel,
+    loader: DataLoader,
+    device: torch.device,
+    args: argparse.Namespace,
+    has_pose_aux: bool,
+    desc: str,
+    concept_names: list[str] | None = None,
+    collect_details: bool = False,
+) -> tuple[dict[str, Any], dict[str, float], pd.DataFrame | None, list[dict[str, Any]] | None]:
+    """One pass: classification metrics + concept fidelity (`cos3_txt`, `cos3_geo`, `geo_bce`, `pose`)."""
+    model.eval()
+    logits_all, targets_all = [], []
+    rows_pred: list[dict[str, Any]] = []
+    explanations: list[dict[str, Any]] = []
+    acc_l: dict[str, list[float]] = {"l_txt": [], "l_geo": [], "l_geo_cos": [], "l_pose": []}
+    for batch in tqdm(loader, desc=desc, leave=False):
+        frames = batch["frames"].to(device, non_blocking=True)
+        s_text = batch["s_text"].to(device, non_blocking=True)
+        c_geo = batch["c_geo"].to(device, non_blocking=True)
+        pose_eye = batch["pose_eye"].to(device, non_blocking=True)
+        pose_valid = batch["pose_valid"].to(device, non_blocking=True)
+        labels = batch["label"].numpy()
+        with torch.amp.autocast("cuda", enabled=args.amp and device.type == "cuda"):
+            out = model(frames, geo_direct=c_geo, run_stage2=True)
+            ls = _joint_concept_losses(model, out, s_text, c_geo, pose_eye, pose_valid, args, has_pose_aux)
+        for k in acc_l:
+            acc_l[k].append(float(ls[k].item()))
+        logits_np = out["logits"].detach().float().cpu().numpy()
+        logits_all.append(logits_np)
+        targets_all.append(labels)
+        if collect_details:
+            _append_eval_details(
+                model=model, out=out, logits_np=logits_np, labels_np=labels,
+                clip_ids=[str(x) for x in batch["clip_id"]], subjects=[str(x) for x in batch["subject"]],
+                device=device, concept_names=concept_names, rows_pred=rows_pred, explanations=explanations,
+            )
+    metrics = compute_all_metrics(np.concatenate(logits_all, axis=0), np.concatenate(targets_all, axis=0))
+    mean = {k: (float(np.mean(v)) if v else 0.0) for k, v in acc_l.items()}
+    fidelity = {
+        "cos3_txt": round(1.0 - mean["l_txt"], 4),
+        "cos3_geo": round(1.0 - mean["l_geo_cos"], 4) if args.lambda_geo_cos > 0 else 0.0,
+        "geo_bce": round(mean["l_geo"], 4),
+        "pose_l1": round(mean["l_pose"], 4),
+    }
+    df_pred = pd.DataFrame(rows_pred) if collect_details else None
+    return metrics, fidelity, df_pred, (explanations if collect_details else None)
+
+
+def _fmt_fid(f: dict[str, float]) -> str:
+    return f"cos3_txt={f['cos3_txt']:.4f}, cos3_geo={f['cos3_geo']:.4f}, geo_bce={f['geo_bce']:.4f}, pose={f['pose_l1']:.4f}"
 
 
 def _run_one(
@@ -554,12 +672,6 @@ def _run_one(
     device: torch.device,
     t_start: float,
 ) -> dict[str, Any] | None:
-    run_name = f"ec_cbm_{args.mode}_{split_tag}_s{seed}"
-    done_file = run_dir / "metrics.json"
-    if args.resume and done_file.is_file():
-        print(f"[Skip] {run_name} đã xong trước đó.")
-        return json.loads(done_file.read_text(encoding="utf-8"))
-
     cache_path = _resolve_cache_path(args.concepts_cache, split_tag)
     bundle = torch.load(cache_path, map_location="cpu", weights_only=False)
     splits = np.array(bundle["splits"])
@@ -575,6 +687,18 @@ def _run_one(
     else:
         pose_eye = torch.zeros((len(clip_ids), s_text.shape[1], 5), dtype=torch.float32)
         pose_valid = torch.zeros((len(clip_ids), s_text.shape[1]), dtype=torch.float32)
+    use_motif_pose = bool(args.motif_pose and has_pose_aux)
+
+    run_prefix = "ec_jcbm" if args.stage3_epochs > 0 else "ec_cbm"
+    if use_motif_pose:
+        run_prefix += "p"
+    run_name = f"{run_prefix}_{args.mode}_{split_tag}_s{seed}"
+    done_file = run_dir / "metrics.json"
+    if args.resume and done_file.is_file():
+        print(f"[Skip] {run_name} đã xong trước đó.")
+        return json.loads(done_file.read_text(encoding="utf-8"))
+    if args.motif_pose and not has_pose_aux:
+        print(f"[WARNING] {run_name}: --motif-pose được bật nhưng cache không có Pose_eye → tự động tắt motif_pose.")
 
     if args.max_clips > 0 and len(clip_ids) > args.max_clips:
         keep = np.arange(len(clip_ids))[: args.max_clips]
@@ -600,23 +724,36 @@ def _run_one(
 
     set_seed(seed)
     vis_cfg = EngageCLIPVisualConfig(num_windows=int(bundle.get("num_windows", 5)), vit_mode=args.vit_mode)
-    cfg = EngageCLIPConceptConfig(visual=vis_cfg, num_text=s_text.shape[-1], num_geo=c_geo.shape[-1], mode=args.mode)
+    cfg = EngageCLIPConceptConfig(
+        visual=vis_cfg, num_text=s_text.shape[-1], num_geo=c_geo.shape[-1], mode=args.mode, motif_pose=use_motif_pose
+    )
     model = EngageCLIPConceptModel(cfg).to(device)
     if args.init_engageclip_ckpt is not None and args.init_engageclip_ckpt.is_file():
         matched = model.visual_branch.load_from_engageclip_checkpoint(args.init_engageclip_ckpt)
         print(f"[WarmStart] Loaded {len(matched)} visual tensors from {args.init_engageclip_ckpt}")
 
-    concept_names = _active_concept_names(bundle, args.mode)
+    concept_names = _active_concept_names(bundle, args.mode, motif_pose=use_motif_pose)
     run_dir.mkdir(parents=True, exist_ok=True)
     s1_best_p = run_dir / "stage1_best.pt"
     s2_best_p = run_dir / "stage2_best.pt"
+    s3_best_p = run_dir / "stage3_best.pt"
     scaler = torch.amp.GradScaler("cuda", enabled=(args.amp and device.type == "cuda"))
 
     model.set_stage(1)
     stage1_trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
 
+    # Reuse a Stage-1 checkpoint trained in an earlier run (e.g. Sequential CBM outputs) to skip Stage 1
+    s1_load_p = s1_best_p
+    if not s1_best_p.is_file():
+        init_p = _resolve_init_stage1(args.init_stage1_from, split_tag, seed)
+        if init_p is not None:
+            s1_load_p = init_p
+            print(f"[InitStage1] {run_name}: nạp Stage 1 có sẵn từ {init_p} → bỏ qua huấn luyện Stage 1")
+        elif args.init_stage1_from:
+            print(f"[InitStage1][WARNING] Không tìm thấy stage1_best.pt cho {split_tag} trong {args.init_stage1_from} → sẽ train Stage 1 từ đầu")
+
     # -------------------- STAGE 1: Visual + Disentangled Bottleneck --------------------
-    if args.stage1_epochs > 0 and not (args.resume and s1_best_p.is_file()):
+    if args.stage1_epochs > 0 and not s1_load_p.is_file() and not (args.resume and s1_best_p.is_file()):
         model.set_stage(1)
         opt1 = torch.optim.AdamW(
             model.get_stage1_param_groups(
@@ -717,14 +854,24 @@ def _run_one(
                 print(f"[Pause] Đạt giới hạn --time-budget-hours={args.time_budget_hours}h tại Stage 1.")
                 return None
 
-    if s1_best_p.is_file():
+    s1_val_stats: dict[str, Any] = {}
+    if s1_load_p.is_file():
+        s1_ckpt = torch.load(s1_load_p, map_location="cpu", weights_only=False)
+        model.load_state_dict(s1_ckpt["model"], strict=False)
+        s1_val_stats = dict(s1_ckpt.get("val_stats", {}) or {})
+        del s1_ckpt
+    elif s1_best_p.is_file():
         s1_ckpt = torch.load(s1_best_p, map_location="cpu", weights_only=False)
         model.load_state_dict(s1_ckpt["model"], strict=False)
+        s1_val_stats = dict(s1_ckpt.get("val_stats", {}) or {})
+        del s1_ckpt
 
     _fit_stage1_scale_stats(model, dl_tr_eval, device, use_amp=args.amp)
     txt_std_mean = float(model.bottleneck.text_std.mean().item()) if model.bottleneck.num_text > 0 else 0.0
     geo_std_mean = float(model.bottleneck.geo_std.mean().item()) if model.bottleneck.num_geo > 0 else 0.0
-    print(f"[{run_name}] Stage 1 Concept Std | text_std_mean={txt_std_mean:.5f} | geo_std_mean={geo_std_mean:.5f}")
+    pose_std_mean = float(model.bottleneck.pose_std.mean().item()) if use_motif_pose else 0.0
+    pose_std_str = f" | pose_std_mean={pose_std_mean:.5f}" if use_motif_pose else ""
+    print(f"[{run_name}] Stage 1 Concept Std | text_std_mean={txt_std_mean:.5f} | geo_std_mean={geo_std_mean:.5f}{pose_std_str}")
     if (args.mode in ("rgb", "hybrid", "text_only") and txt_std_mean < 1e-3) or (args.mode in ("rgb", "geo_only") and geo_std_mean < 1e-3):
         print(f"[WARNING] [{run_name}] Concept bottleneck variance near zero (text={txt_std_mean:.5f}, geo={geo_std_mean:.5f}); check visual backbone / learning rate!")
 
@@ -848,6 +995,142 @@ def _run_one(
         val_m, df_val, _ = evaluate_stage2(model, dl_va, device, use_amp=args.amp, desc=f"{run_name} | Best Val", concept_names=concept_names, collect_details=True)
         test_m, df_test, te_exp = evaluate_stage2(model, dl_te, device, use_amp=args.amp, desc=f"{run_name} | Best Test", concept_names=concept_names, collect_details=True)
 
+    stage2_val_m = val_m
+    stage2_test_m = test_m
+    stage2_best_ep = best_ep
+    fid_before_s3: dict[str, float] | None = None
+    fid_after_s3: dict[str, float] | None = None
+    fid_test_s3: dict[str, float] | None = None
+
+    # -------------------- STAGE 3 (Optional): Joint CBM End-to-End Fine-Tuning --------------------
+    if args.stage3_epochs > 0:
+        g_txt_s2, g_geo_s2 = model.motif_head.branch_gates()
+        g_pose_s2 = model.motif_head.pose_gate()
+        gp_s2_str = f", pose:{g_pose_s2:.2f}" if g_pose_s2 is not None else ""
+        print(
+            f"[{run_name}] Stage 2 Baseline | best@ep{stage2_best_ep} | gates=(txt:{g_txt_s2:.2f}, geo:{g_geo_s2:.2f}{gp_s2_str}) | "
+            f"Val Acc={stage2_val_m['acc_pct']:.2f}% | Test Acc={stage2_test_m['acc_pct']:.2f}% | "
+            f"F1={stage2_test_m['macro_f1']:.4f} | QWK={stage2_test_m['qwk']:.4f} | 0<->3={stage2_test_m['extreme_jumps_0_3']}"
+        )
+
+        # Measure exact Concept Fidelity BEFORE Stage 3 on Val for before-vs-after thesis audit
+        _, fid_before_s3, _, _ = _eval_joint(model, dl_va, device, args, has_pose_aux, desc=f"{run_name} | S3 Pre-Fidelity")
+        print(f"[{run_name}] Stage 3 Pre-Fidelity (Val) | {_fmt_fid(fid_before_s3)}")
+
+        model.set_stage(3)
+        best_s3_score = stage2_val_m["acc_pct"] + 15.0 * stage2_val_m["macro_f1"] + 10.0 * stage2_val_m["qwk"]
+        best_s3_ep = 0
+        # Seed Stage-3 best checkpoint with Stage-2 best so Stage 3 never regresses on Val
+        torch.save(
+            {"epoch": 0, "model": _trainable_state_dict(model), "val_metrics": stage2_val_m, "val_fidelity": fid_before_s3},
+            s3_best_p,
+        )
+
+        opt3 = torch.optim.AdamW(
+            model.get_stage3_param_groups(
+                lr_vision=args.lr_s3_vision,
+                lr_temporal=args.lr_s3_temporal,
+                lr_prompts=args.lr_s3_prompts,
+                lr_proj=args.lr_s3_proj,
+                lr_motif=args.lr_s3_motif,
+            )
+        )
+        total_s3_steps = max(args.stage3_epochs * max(len(dl_tr) // max(args.grad_accum, 1), 1), 1)
+        warmup_s3_steps = max(int(0.1 * total_s3_steps), 1)
+        s3_step = 0
+        trainable_s3_params = [p for p in model.parameters() if p.requires_grad]
+
+        ep3_bar = tqdm(range(1, args.stage3_epochs + 1), desc=f"{run_name} | Stage 3 Joint (Epochs)")
+        for ep in ep3_bar:
+            model.train()
+            opt3.zero_grad()
+            ep_tot, ep_task, ep_con = [], [], []
+            pbar = tqdm(dl_tr, desc=f"{run_name} | S3 Ep {ep:02d}/{args.stage3_epochs}", leave=False)
+            for bi, batch in enumerate(pbar):
+                frames = batch["frames"].to(device, non_blocking=True)
+                s_txt_b = batch["s_text"].to(device, non_blocking=True)
+                c_geo_b = batch["c_geo"].to(device, non_blocking=True)
+                pose_b = batch["pose_eye"].to(device, non_blocking=True)
+                pvalid_b = batch["pose_valid"].to(device, non_blocking=True)
+                yb = batch["label"].to(device, non_blocking=True)
+                with torch.amp.autocast("cuda", enabled=(args.amp and device.type == "cuda")):
+                    out = model(frames, geo_direct=c_geo_b, run_stage2=True)
+                    logits = out["logits"] + prior_bias
+                    l_task = (
+                        F.cross_entropy(logits, yb, label_smoothing=args.label_smoothing)
+                        + args.lambda_emd * ordinal_emd_loss(logits, yb)
+                        + args.lambda_l1 * model.motif_head.l1_weight_penalty()
+                        + args.lambda_sparse * model.motif_head.sparse_act_penalty(out["z"])
+                    )
+                    ls = _joint_concept_losses(model, out, s_txt_b, c_geo_b, pose_b, pvalid_b, args, has_pose_aux)
+                    loss = l_task + args.alpha_concept * ls["l_concept"] + args.lambda_ortho * ls["l_ort"]
+                    loss_scaled = loss / max(args.grad_accum, 1)
+
+                scaler.scale(loss_scaled).backward()
+                ep_tot.append(float(loss.item()))
+                ep_task.append(float(l_task.item()))
+                ep_con.append(float(ls["l_concept"].item()))
+                if (bi + 1) % args.grad_accum == 0 or (bi + 1) == len(dl_tr):
+                    if args.max_grad_norm > 0:
+                        scaler.unscale_(opt3)
+                        torch.nn.utils.clip_grad_norm_(trainable_s3_params, max_norm=args.max_grad_norm)
+                    scaler.step(opt3)
+                    scaler.update()
+                    opt3.zero_grad()
+                    s3_step += 1
+                    _set_warmup_cosine_lr(opt3, s3_step, total_s3_steps, warmup_s3_steps)
+                pbar.set_postfix(loss=f"{loss.item():.4f}", task=f"{l_task.item():.4f}", con=f"{ls['l_concept'].item():.4f}")
+
+            val_s3, fid_s3, _, _ = _eval_joint(model, dl_va, device, args, has_pose_aux, desc=f"{run_name} | S3 Val")
+            sel_score = val_s3["acc_pct"] + 15.0 * val_s3["macro_f1"] + 10.0 * val_s3["qwk"]
+            if sel_score >= best_s3_score:
+                best_s3_score = sel_score
+                best_s3_ep = ep
+                torch.save(
+                    {"epoch": ep, "model": _trainable_state_dict(model), "val_metrics": val_s3, "val_fidelity": fid_s3},
+                    s3_best_p,
+                )
+            tr_tot = float(np.mean(ep_tot))
+            tr_task = float(np.mean(ep_task))
+            tr_con = float(np.mean(ep_con))
+            ep3_bar.set_postfix(
+                val_acc=f"{val_s3['acc_pct']:.2f}%",
+                f1=f"{val_s3['macro_f1']:.4f}",
+                qwk=f"{val_s3['qwk']:.3f}",
+                best=f"ep{best_s3_ep}",
+            )
+            print(
+                f"[{run_name}] Stage 3 Ep {ep:02d}/{args.stage3_epochs} | "
+                f"tr={tr_tot:.4f} (task={tr_task:.4f}, con={tr_con:.4f}) | "
+                f"val_acc={val_s3['acc_pct']:.2f}% | val_f1={val_s3['macro_f1']:.4f} | val_qwk={val_s3['qwk']:.4f} | "
+                f"fid=({_fmt_fid(fid_s3)}) | best@{best_s3_ep}"
+            )
+
+            if args.time_budget_hours > 0 and (time.time() - t_start) / 3600.0 >= args.time_budget_hours:
+                print(f"[Pause] Đạt giới hạn --time-budget-hours={args.time_budget_hours}h tại Stage 3 Ep {ep}.")
+                break
+
+        val_final_m, _, _, _ = _eval_joint(model, dl_va, device, args, has_pose_aux, desc=f"{run_name} | S3 Final Val")
+        test_final_m, _, _, _ = _eval_joint(model, dl_te, device, args, has_pose_aux, desc=f"{run_name} | S3 Final Test")
+
+        if s3_best_p.is_file():
+            s3_ckpt = torch.load(s3_best_p, map_location="cpu", weights_only=False)
+            model.load_state_dict(s3_ckpt["model"], strict=False)
+            best_ep = int(s3_ckpt.get("epoch", best_s3_ep))
+        else:
+            best_ep = best_s3_ep
+
+        val_m, fid_after_s3, df_val, _ = _eval_joint(
+            model, dl_va, device, args, has_pose_aux, desc=f"{run_name} | S3 Best Val", concept_names=concept_names, collect_details=True
+        )
+        test_m, fid_test_s3, df_test, te_exp = _eval_joint(
+            model, dl_te, device, args, has_pose_aux, desc=f"{run_name} | S3 Best Test", concept_names=concept_names, collect_details=True
+        )
+        print(
+            f"[{run_name}] Stage 3 Concept Fidelity (Val) | "
+            f"BEFORE: ({_fmt_fid(fid_before_s3)}) -> AFTER: ({_fmt_fid(fid_after_s3)})"
+        )
+
     if df_val is not None:
         df_val.to_csv(run_dir / "val_predictions.csv", index=False)
     if df_test is not None:
@@ -857,24 +1140,40 @@ def _run_one(
 
     trainable_params = int(stage1_trainable_params + sum(p.numel() for p in model.motif_head.parameters()))
     g_txt, g_geo = model.motif_head.branch_gates()
+    g_pose = model.motif_head.pose_gate()
+    gates_dict: dict[str, float] = {"g_text": round(g_txt, 4), "g_geo": round(g_geo, 4)}
+    if g_pose is not None:
+        gates_dict["g_pose"] = round(g_pose, 4)
     summary = {
         "run_name": run_name,
+        "version_tag": args.version_tag,
         "protocol": split_tag,
         "mode": args.mode,
         "vit_mode": args.vit_mode,
+        "motif_pose": use_motif_pose,
+        "stage3_epochs": int(args.stage3_epochs),
+        "alpha_concept": float(args.alpha_concept),
         "seed": seed,
         "best_epoch": best_ep,
+        "stage2_best_epoch": stage2_best_ep,
         "trainable_params": trainable_params,
-        "branch_gates": {"g_text": round(g_txt, 4), "g_geo": round(g_geo, 4)},
+        "branch_gates": gates_dict,
+        "stage2_val": stage2_val_m,
+        "stage2_test": stage2_test_m,
+        "fidelity_before_s3": fid_before_s3,
+        "fidelity_after_s3": fid_after_s3,
+        "fidelity_test_s3": fid_test_s3,
         "val": val_m,
         "test": test_m,
         "val_final": val_final_m,
         "test_final": test_final_m,
     }
     done_file.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+    gp_str = f", pose:{g_pose:.2f}" if g_pose is not None else ""
+    delta_s3 = f" (ΔS3={test_m['acc_pct'] - stage2_test_m['acc_pct']:+.2f}%)" if args.stage3_epochs > 0 else ""
     print(
-        f"[{run_name}] DONE | best@ep{best_ep} | gates=(txt:{g_txt:.2f}, geo:{g_geo:.2f}) | "
-        f"Test Acc={test_m['acc_pct']:.2f}% | F1={test_m['macro_f1']:.4f} | QWK={test_m['qwk']:.4f} | 0<->3={test_m['extreme_jumps_0_3']}"
+        f"[{run_name}] DONE | best@ep{best_ep} | gates=(txt:{g_txt:.2f}, geo:{g_geo:.2f}{gp_str}) | "
+        f"Test Acc={test_m['acc_pct']:.2f}%{delta_s3} | F1={test_m['macro_f1']:.4f} | QWK={test_m['qwk']:.4f} | 0<->3={test_m['extreme_jumps_0_3']}"
     )
     return summary
 
@@ -891,6 +1190,17 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--vit-mode", choices=["frozen", "last2", "last4", "full"], default="frozen")
     ap.add_argument("--stage1-epochs", type=int, default=12)
     ap.add_argument("--stage2-epochs", type=int, default=30)
+    ap.add_argument("--stage3-epochs", type=int, default=0, help="If >0, run Stage 3 Joint CBM end-to-end fine-tuning (Visual + Bottleneck + MoTIF)")
+    ap.add_argument("--motif-pose", action="store_true", default=False, help="Include 5 continuous RGB-predicted [Pose] concepts (yaw, pitch, roll, EAR, MAR) directly in MoTIF")
+    ap.add_argument("--alpha-concept", type=float, default=0.5, help="Concept-anchoring loss weight in Stage 3 Joint CBM (prevents concept drift)")
+    ap.add_argument("--lr-s3-vision", type=float, default=5e-6)
+    ap.add_argument("--lr-s3-temporal", type=float, default=1e-4)
+    ap.add_argument("--lr-s3-prompts", type=float, default=2e-4)
+    ap.add_argument("--lr-s3-proj", type=float, default=1e-3)
+    ap.add_argument("--lr-s3-motif", type=float, default=2e-3)
+    ap.add_argument("--max-grad-norm", type=float, default=5.0)
+    ap.add_argument("--init-stage1-from", type=Path, nargs="+", default=None, help="Directory(ies) of prior runs to reuse stage1_best.pt and skip Stage 1")
+    ap.add_argument("--version-tag", type=str, default="", help="Optional version label saved in metrics.json / summary CSV for thesis tracking")
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--grad-accum", type=int, default=4)
     ap.add_argument("--cache-stage2", action="store_true", default=True)
@@ -943,16 +1253,23 @@ def main(argv: list[str] | None = None) -> None:
     if results:
         rows = []
         for r in results:
-            for sp in ("val", "test", "val_final", "test_final"):
+            split_keys = ["val", "test", "val_final", "test_final"]
+            if int(r.get("stage3_epochs", 0)) > 0 and "stage2_test" in r:
+                split_keys = ["stage2_val", "stage2_test"] + split_keys
+            for sp in split_keys:
                 m = r[sp]
                 rows.append(
                     {
+                        "version_tag": r.get("version_tag", ""),
                         "run_name": r["run_name"],
                         "protocol": r["protocol"],
                         "mode": r["mode"],
+                        "vit_mode": r.get("vit_mode", ""),
+                        "motif_pose": r.get("motif_pose", False),
+                        "stage3_epochs": r.get("stage3_epochs", 0),
                         "seed": r["seed"],
                         "split": sp,
-                        "best_epoch": r["best_epoch"],
+                        "best_epoch": r["stage2_best_epoch"] if sp.startswith("stage2_") else r["best_epoch"],
                         "trainable_params": r["trainable_params"],
                         "acc_pct": m["acc_pct"],
                         "macro_f1": m["macro_f1"],
@@ -969,7 +1286,13 @@ def main(argv: list[str] | None = None) -> None:
         cols = ["acc_pct", "macro_f1", "uar", "qwk", "mae_expected", "ece", "extreme_jumps_0_3"]
         stat_rows = []
         for sp, grp in df_runs.groupby("split", sort=False):
-            row = {"protocol": args.protocol, "mode": args.mode, "split": sp, "n": len(grp)}
+            row = {
+                "version_tag": args.version_tag,
+                "protocol": args.protocol,
+                "mode": args.mode,
+                "split": sp,
+                "n": len(grp),
+            }
             for c in cols:
                 row[f"{c}_mean"] = round(float(grp[c].mean()), 4)
                 row[f"{c}_std"] = round(float(grp[c].std(ddof=1)) if len(grp) > 1 else 0.0, 4)
