@@ -49,7 +49,8 @@ Dùng trực tiếp đặc trưng khái niệm chuẩn offline (CLIP `S_text` + 
 | **v1** | `aff27aa`..`a1dabaa` | Khởi tạo 2 giai đoạn (`Sequential CBM`, `ViT frozen`) | Official (s42) | 38.95M | 50.27 *(lỗi)* | 0.1673 | 0.0000 | 457 | **Lỗi bug `batch_first` của OpenAI CLIP** làm sụp đổ biểu diễn về hằng số (đoán 1 lớp). Đã chẩn đoán & sửa triệt để ở `v2`. |
 | **v2** | `813ddf1`..`f2562f9` | Sửa `batch_first=False` + L2-norm đầu vào cổ chai (`×10`) + `proj_geo.bias=-3.0` + `λ_geo=5.0, λ_geo_cos=0.5` + `lr_temporal=2e-4` (`Sequential CBM`, `ViT frozen`) | Official (s42) | 38.95M | **65.65** *(Val 66.57)* | 0.4983 | **0.6971** | **86** | **Bước ngoặt:** Vượt EmotiW Official (`+3.65%`), EngageNet MARLIN (`+0.45%`), toàn bộ baseline MARLIN tái lập (`+0.65%`), QWK đạt kỷ lục dự án `0.6971`. |
 | **v3** | `cb0fa0b` | `Sequential CBM` + Mở khóa **`last4` ViT** + Nhánh phụ **`Pose_eye` Smooth-L1** (`yaw, pitch, roll, EAR, MAR`) ở Stage 1 + **`MoTIF` Branch Gates** + **`Ordinal EMD Loss`** ở Stage 2 | CV5 `3:1:1` (Fold 0–3; Fold 4 đang chạy) | 67.70M | **60.75** *(TB 4 fold: 62.71 / 61.61 / 56.83 / 61.84)* | **0.4882** | **0.6395** | 103 *(TB)* | Thuần RGB **vượt trần Offline `text+geo` cùng 4 fold** (`60.75%` vs `60.31%`, QWK `0.6395` vs `0.6040`). Tuy nhiên bị khóa ở trần ~61–62% do nhánh Visual chưa từng học từ nhãn `y`. |
-| **v4** | *(mới)* | **`Joint CBM` (Thêm Stage 3)** + Đưa trực tiếp **5 khái niệm `[Pose]` liên tục** vào `MoTIF` (`--motif-pose --stage3-epochs 8 --alpha-concept 0.5`), nạp `stage1_best.pt` từ `v3` | CV5 `3:1:1` *(thử nhanh Fold 0 trước)* | 67.70M | *Chờ chạy* | *Chờ chạy* | *Chờ chạy* | *Chờ chạy* | Cho gradient từ nhãn `y` chảy ngược về Visual trong khi vẫn giữ neo khái niệm `α·L_concept` + đo độ trung thực khái niệm Trước/Sau Stage 3. |
+| **v4** | `7ad2e3b` | **`Joint CBM` (Stage 3, 1-view, `α=0.5`, 8 ep)** + Đưa trực tiếp **5 khái niệm `[Pose]` liên tục** vào `MoTIF` (`--motif-pose`), nạp `stage1_best.pt` từ `v3` | CV5 Fold 0 (`s42`, `best@ep5`) | 67.70M | **68.07** *(S2: 64.51; +5.36% vs v3!)* | **0.5969** *(+0.120!)* | **0.8000** *(+0.147!)* | **27** *(-82% lỗi!)* | **ĐỘT PHÁ LỚN:** Nhảy vọt toàn diện trên mọi chỉ số (`UAR=0.5836, MAE=0.4969, ECE=0.0641`), giữ độ trung thực khái niệm gần như nguyên vẹn (`cos3_txt` Val `0.5338→0.5141`, Test `0.5395`)! |
+| **v4.1** | `7ad2e3b` | **`Joint CBM` bản bung lực giống EngageCLIP:** bật **`--dual-train-views`** (2 view/clip) + `10 ep` Stage 3 + `α=0.3` + `lr_s3_vision=1e-5` | CV5 `3:1:1` (Fold 0–1, rồi 2–4) | 67.70M | *Chuẩn bị chạy* | *Chuẩn bị chạy* | *Chuẩn bị chạy* | *Chuẩn bị chạy* | Khai thác đủ 2 view lệch pha giống EngageCLIP để chống overfit sau Ep 5 và đẩy vượt mốc `70.71%`. |
 
 ---
 
@@ -76,3 +77,20 @@ Dùng trực tiếp đặc trưng khái niệm chuẩn offline (CLIP `S_text` + 
    - Tốc độ học nhẹ có warmup + cosine decay (`lr_s3_vision=5e-6`, `lr_s3_temporal=1e-4`, `lr_s3_prompts=2e-4`, `lr_s3_proj=1e-3`, `lr_s3_motif=2e-3`, gradient clipping `5.0`).
 3. **Kiểm chứng Chống Trôi nghĩa Khái niệm (Concept Fidelity Audit):**
    - Tự động đo và lưu `cos3_txt`, `cos3_geo`, `geo_bce`, `pose_l1` **trước và sau Stage 3** vào `metrics.json` (`fidelity_before_s3`, `fidelity_after_s3`, `fidelity_test_s3`) cùng với `stage2_test` vs `test` trong `summary_per_run.csv`.
+
+### 4.1. Kết quả kiểm chứng `v4` trên CV5 Fold 0 (`1-view`, `α=0.5`, `best@ep5`)
+
+| Giai đoạn (cùng CV5 Fold 0) | Gates `(txt, geo, pose)` | Test Acc (%) | Test F1 | Test UAR | Test QWK | MAE | ECE | Lỗi `0↔3` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Offline `text+geo` (MediaPipe + CLIP) | — | 59.38 | 0.4813 | 0.4725 | 0.6237 | 0.6692 | 0.0731 | 97 |
+| Offline `geo_only` (MediaPipe trực tiếp) | — | 64.34 | 0.5144 | 0.5052 | 0.6503 | 0.6070 | 0.0231 | 128 |
+| `v3` (`Sequential CBM`, thuần RGB) | `(0.95, 1.13, —)` | 62.71 | 0.4772 | 0.4964 | 0.6531 | 0.6216 | 0.0464 | 150 |
+| `v4` Stage 2 Baseline *(+5 `[Pose]`)* | `(1.23, 1.04, 0.87)` | 64.51 | 0.5195 | — | 0.6808 | — | — | 114 |
+| **`v4` Stage 3 Joint CBM (`best@ep5`)** | **`(1.19, 1.01, 0.84)`** | **68.07** | **0.5969** | **0.5836** | **0.8000** | **0.4969** | **0.0641** | **27** |
+
+- **Độ trung thực khái niệm (`Concept Fidelity`) Trước vs Sau Stage 3:**
+  - *Val Trước Stage 3:* `cos3_txt = 0.5338`, `cos3_geo = 0.2666`, `geo_bce = 0.1426`, `pose_l1 = 0.1987`
+  - *Val Sau Stage 3 (`best@ep5`):* `cos3_txt = 0.5141` (`-0.0197`), `cos3_geo = 0.2481` (`-0.0185`), `geo_bce = 0.1453` (`+0.0027`), `pose_l1 = 0.2147` (`+0.0160`)
+  - *Test Sau Stage 3 (`best@ep5`):* `cos3_txt = 0.5395`, `cos3_geo = 0.2292`, `geo_bce = 0.1468`, `pose_l1 = 0.3060`
+  - **Kết luận khoa học:** Độ trung thực khái niệm chỉ dao động dưới `~0.02`, trong khi Test Acc nhảy `+5.36%`, Macro-F1 nhảy `+0.1197`, **QWK đạt `0.8000`** (`+0.1469`), và lỗi nhảy cực đoan `0↔3` giảm **82%** (`150 → 27`)!
+
