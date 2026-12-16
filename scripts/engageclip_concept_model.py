@@ -70,17 +70,19 @@ def row_orthogonality_loss(w_a: torch.Tensor, w_b: torch.Tensor, eps: float = 1e
 
 
 class DisentangledConceptBottleneck(nn.Module):
-    """Dual linear concept projections (`W_text`, `W_geo`) + scale alignment buffers."""
+    """Dual linear concept projections (`W_text`, `W_geo`) + train-only pose aux & scale buffers."""
 
-    def __init__(self, embed_dim: int, num_text: int, num_geo: int, vis_scale: float = 10.0) -> None:
+    def __init__(self, embed_dim: int, num_text: int, num_geo: int, vis_scale: float = 10.0, num_pose_aux: int = 5) -> None:
         super().__init__()
         self.embed_dim = int(embed_dim)
         self.num_text = int(num_text)
         self.num_geo = int(num_geo)
         self.vis_scale = float(vis_scale)
+        self.num_pose_aux = int(num_pose_aux)
 
         self.proj_text = nn.Linear(self.embed_dim, self.num_text) if self.num_text > 0 else None
         self.proj_geo = nn.Linear(self.embed_dim, self.num_geo) if self.num_geo > 0 else None
+        self.proj_pose_aux = nn.Linear(self.embed_dim, self.num_pose_aux) if self.num_pose_aux > 0 else None
 
         # Running/fitted Train scale statistics for aligning Z_text and Z_geo into MoTIF
         self.register_buffer("text_mean", torch.zeros(max(self.num_text, 1)))
@@ -94,6 +96,9 @@ class DisentangledConceptBottleneck(nn.Module):
         if self.proj_geo is not None:
             nn.init.trunc_normal_(self.proj_geo.weight, std=0.02)
             nn.init.constant_(self.proj_geo.bias, -3.0)
+        if self.proj_pose_aux is not None:
+            nn.init.trunc_normal_(self.proj_pose_aux.weight, std=0.02)
+            nn.init.zeros_(self.proj_pose_aux.bias)
 
     @torch.no_grad()
     def set_text_stats(self, mean: torch.Tensor, std: torch.Tensor) -> None:
@@ -113,10 +118,12 @@ class DisentangledConceptBottleneck(nn.Module):
         text_raw = self.proj_text(x_norm) if self.proj_text is not None else None
         geo_logits = self.proj_geo(x_norm) if self.proj_geo is not None else None
         geo_probs = torch.sigmoid(geo_logits) if geo_logits is not None else None
+        pose_aux = self.proj_pose_aux(x_norm) if self.proj_pose_aux is not None else None
         return {
             "text_raw": text_raw,
             "geo_logits": geo_logits,
             "geo_probs": geo_probs,
+            "pose_aux": pose_aux,
         }
 
     def ortho_loss(self) -> torch.Tensor:
@@ -171,10 +178,18 @@ class MoTIFTemporalHead(nn.Module):
         num_classes: int = 4,
         init_tau: float = 1.0,
         learn_tau: bool = True,
+        split_idx: int | None = None,
     ) -> None:
         super().__init__()
         self.num_concepts = int(num_concepts)
         self.num_classes = int(num_classes)
+        self.split_idx = int(split_idx) if (split_idx is not None and 0 < int(split_idx) < self.num_concepts) else None
+        if self.split_idx is not None:
+            self.log_gate_text = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
+            self.log_gate_geo = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
+        else:
+            self.log_gate_text = None
+            self.log_gate_geo = None
         self.attn = DiagonalTemporalAttention(self.num_concepts)
         self.gamma = nn.Parameter(torch.ones(1, 1, self.num_concepts))
         self.delta = nn.Parameter(torch.zeros(1, 1, self.num_concepts))
@@ -188,11 +203,24 @@ class MoTIFTemporalHead(nn.Module):
     def tau(self) -> torch.Tensor:
         return self.log_tau.exp().clamp(0.1, 10.0)
 
+    def branch_gates(self) -> tuple[float, float]:
+        if self.split_idx is None or self.log_gate_text is None or self.log_gate_geo is None:
+            return (1.0, 1.0)
+        return (
+            float(self.log_gate_text.exp().clamp(0.2, 3.0).item()),
+            float(self.log_gate_geo.exp().clamp(0.2, 3.0).item()),
+        )
+
     def forward(self, x: torch.Tensor, mask: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
         # x: (B, T, C)
         B, T, _ = x.shape
         if mask is None:
             mask = torch.ones((B, T), device=x.device, dtype=x.dtype)
+
+        if self.split_idx is not None and self.log_gate_text is not None and self.log_gate_geo is not None:
+            g_t = self.log_gate_text.exp().clamp(0.2, 3.0).to(dtype=x.dtype)
+            g_g = self.log_gate_geo.exp().clamp(0.2, 3.0).to(dtype=x.dtype)
+            x = torch.cat([x[..., : self.split_idx] * g_t, x[..., self.split_idx :] * g_g], dim=-1)
 
         h, attn = self.attn(x, mask=mask)
         z = F.softplus(self.gamma * h + self.delta) * mask.unsqueeze(-1)  # (B, T, C) >= 0
@@ -266,16 +294,20 @@ class EngageCLIPConceptModel(nn.Module):
 
         if cfg.mode == "text_only":
             c_total = cfg.num_text
+            split_idx = None
         elif cfg.mode == "geo_only":
             c_total = cfg.num_geo
+            split_idx = None
         else:  # "rgb" or "hybrid"
             c_total = cfg.num_text + cfg.num_geo
+            split_idx = cfg.num_text if (cfg.num_text > 0 and cfg.num_geo > 0) else None
 
         self.motif_head = MoTIFTemporalHead(
             num_concepts=c_total,
             num_classes=cfg.num_classes,
             init_tau=cfg.init_tau,
             learn_tau=cfg.learn_tau,
+            split_idx=split_idx,
         )
 
     def _assemble_concept_sequence(
@@ -314,6 +346,7 @@ class EngageCLIPConceptModel(nn.Module):
             "text_raw": bn_out["text_raw"],
             "geo_logits": bn_out["geo_logits"],
             "geo_probs": bn_out["geo_probs"],
+            "pose_aux": bn_out["pose_aux"],
         }
         if run_stage2:
             c_seq = self._assemble_concept_sequence(bn_out, geo_direct=geo_direct)
@@ -325,8 +358,7 @@ class EngageCLIPConceptModel(nn.Module):
     def set_stage(self, stage: int) -> None:
         """Toggle trainable parameters cleanly between Stage 1 (Bottleneck) and Stage 2 (MoTIF)."""
         if stage == 1:
-            for p in self.visual_branch.parameters():
-                p.requires_grad = not (self.cfg.visual.vit_mode == "frozen" and self._is_vit_param(p))
+            self.visual_branch.apply_vit_freeze_policy()
             for p in self.bottleneck.parameters():
                 p.requires_grad = True
             for p in self.motif_head.parameters():

@@ -62,7 +62,7 @@ class EngageCLIPVisualConfig:
     num_frames: int = 20
     num_windows: int = 5
     num_global_prompts: int = 10
-    vit_mode: str = "frozen"       # "frozen" (45.6M params) or "full" (fine-tune ViT at 1e-5)
+    vit_mode: str = "frozen"       # "frozen" | "last2" | "last4" | "full" (unfrozen layers use lr_vision=1e-5)
     local_cond: str = "proj"       # "proj" (Vita-CLIP cls_proj) or "raw"
     use_temporal: bool = True      # Multiframe Integration Transformer (MIT)
     use_vplm: bool = True          # LFP + GVP
@@ -151,10 +151,6 @@ class EngageCLIPVisualBranch(nn.Module):
         self.embed_dim = int(self.visual.proj.shape[1]) if self.visual.proj is not None else self.vision_width
         self.num_layers = len(self.visual.transformer.resblocks)
 
-        if self.cfg.vit_mode == "frozen":
-            for p in self.visual.parameters():
-                p.requires_grad = False
-
         # Temporal embedding across frames
         if self.cfg.use_temporal:
             self.time_embed = nn.Parameter(torch.empty(1, self.cfg.num_frames, 1, self.vision_width))
@@ -203,6 +199,44 @@ class EngageCLIPVisualBranch(nn.Module):
                 ])
                 for p in self.global_prompts:
                     nn.init.trunc_normal_(p, std=0.02)
+
+        self.apply_vit_freeze_policy()
+
+    def apply_vit_freeze_policy(self) -> None:
+        """Apply `vit_mode` ('frozen', 'last2', 'last4', 'last<k>', 'full') cleanly."""
+        for p in self.parameters():
+            p.requires_grad = True
+
+        mode = str(self.cfg.vit_mode).strip().lower()
+        if mode == "frozen":
+            for p in self.visual.parameters():
+                p.requires_grad = False
+        elif mode == "full":
+            for p in self.visual.parameters():
+                p.requires_grad = True
+        elif mode.startswith("last"):
+            try:
+                k = int(mode[4:])
+            except ValueError as exc:
+                raise ValueError(f"Unsupported vit_mode={self.cfg.vit_mode!r}") from exc
+            if k <= 0 or k > self.num_layers:
+                raise ValueError(f"Invalid last<k> vit_mode={self.cfg.vit_mode!r} for num_layers={self.num_layers}")
+            for p in self.visual.parameters():
+                p.requires_grad = False
+            for blk in self.visual.transformer.resblocks[-k:]:
+                for p in blk.parameters():
+                    p.requires_grad = True
+            if hasattr(self.visual, "ln_post") and self.visual.ln_post is not None:
+                for p in self.visual.ln_post.parameters():
+                    p.requires_grad = True
+            if getattr(self.visual, "proj", None) is not None:
+                if isinstance(self.visual.proj, nn.Parameter):
+                    self.visual.proj.requires_grad = True
+                elif isinstance(self.visual.proj, nn.Module):
+                    for p in self.visual.proj.parameters():
+                        p.requires_grad = True
+        else:
+            raise ValueError(f"Unsupported vit_mode={self.cfg.vit_mode!r}; expected 'frozen', 'last2', 'last4', or 'full'.")
 
     def _is_block_batch_first(self, block: nn.Module) -> bool:
         attn = getattr(block, "attn", None)

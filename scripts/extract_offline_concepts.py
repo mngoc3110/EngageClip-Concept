@@ -754,6 +754,7 @@ def main(argv: list[str] | None = None) -> None:
 
         geo_mean = c_geo_all[tr_mask].mean(axis=(0, 1)).astype(np.float32)
         geo_std = np.maximum(c_geo_all[tr_mask].std(axis=(0, 1)), 1e-4).astype(np.float32)
+        pose_eye_all = np.clip((raw_geom["stat"][:, :, :5] - stat_mu[0, :5]) / stat_sd[0, :5], -5.0, 5.0).astype(np.float32)
 
         bundle = {
             "protocol": split_tag,
@@ -764,6 +765,8 @@ def main(argv: list[str] | None = None) -> None:
             "subjects": subjects.tolist(),
             "S_text": torch.from_numpy(s_text_all),
             "C_geo": torch.from_numpy(c_geo_all),
+            "Pose_eye": torch.from_numpy(pose_eye_all),
+            "Pose_valid": torch.from_numpy(raw_geom["valid"].astype(np.float32)),
             "R_miss": torch.from_numpy(raw_geom["miss"].astype(np.float32)),
             "concept_names_text": text_names,
             "concept_names_geo": geo_names,

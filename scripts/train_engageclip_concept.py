@@ -125,8 +125,25 @@ def _scan_existing_npz(faces_dir: Path, expected_total: int | None = None) -> se
     return existing
 
 
+def ordinal_emd_loss(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+    """Squared Earth Mover's Distance over ordinal classes 0 < 1 < 2 < 3."""
+    probs = torch.softmax(logits.float(), dim=-1)
+    y_onehot = F.one_hot(targets.long(), num_classes=probs.shape[-1]).float()
+    cdf_p = torch.cumsum(probs, dim=-1)
+    cdf_y = torch.cumsum(y_onehot, dim=-1)
+    return (cdf_p - cdf_y).pow(2).mean(dim=-1).mean()
+
+
+def masked_smooth_l1_loss(pred: torch.Tensor, target: torch.Tensor, valid_mask: torch.Tensor) -> torch.Tensor:
+    """Masked Smooth-L1 loss on normalized continuous `(yaw, pitch, roll, EAR, MAR)` cues."""
+    mask = valid_mask.float().unsqueeze(-1)
+    denom = (mask.sum() * pred.shape[-1]).clamp_min(1.0)
+    loss_elem = F.smooth_l1_loss(pred.float(), target.float(), reduction="none") * mask
+    return loss_elem.sum() / denom
+
+
 class ConceptVideoDataset(Dataset):
-    """Loads `.npz` face clips paired with cached offline soft concept targets `(S_text, C_geo)`."""
+    """Loads `.npz` face clips paired with cached offline soft concept targets `(S_text, C_geo, Pose_eye)`."""
 
     def __init__(
         self,
@@ -135,6 +152,8 @@ class ConceptVideoDataset(Dataset):
         subjects: list[str],
         s_text: torch.Tensor,
         c_geo: torch.Tensor,
+        pose_eye: torch.Tensor,
+        pose_valid: torch.Tensor,
         faces_dir: Path,
         is_train: bool,
         dual_train_views: bool = True,
@@ -145,6 +164,8 @@ class ConceptVideoDataset(Dataset):
         self.is_train = is_train
         self.s_text = s_text
         self.c_geo = c_geo
+        self.pose_eye = pose_eye
+        self.pose_valid = pose_valid
         self.samples: list[tuple[int, str, int, str, str]] = []
 
         for orig_i, (cid, lbl, subj) in enumerate(zip(clip_ids, labels, subjects)):
@@ -200,6 +221,8 @@ class ConceptVideoDataset(Dataset):
             "label": lbl,
             "s_text": self.s_text[orig_i],
             "c_geo": self.c_geo[orig_i],
+            "pose_eye": self.pose_eye[orig_i],
+            "pose_valid": self.pose_valid[orig_i],
             "clip_id": cid,
             "subject": subj,
         }
@@ -237,29 +260,39 @@ def _eval_stage1(
     mode: str,
     lambda_geo: float,
     lambda_geo_cos: float,
+    lambda_pose: float,
     lambda_ortho: float,
+    use_pose_aux: bool,
     use_amp: bool,
     desc: str,
 ) -> dict[str, float]:
     model.eval()
-    totals, txts, geos, geo_coss, orthos = [], [], [], [], []
+    totals, txts, geos, geo_coss, poses, orthos = [], [], [], [], [], []
     use_txt = mode in ("rgb", "hybrid", "text_only")
     use_geo = mode in ("rgb", "geo_only")
     for batch in tqdm(loader, desc=desc, leave=False):
         frames = batch["frames"].to(device, non_blocking=True)
         s_text = batch["s_text"].to(device, non_blocking=True)
         c_geo = batch["c_geo"].to(device, non_blocking=True)
+        pose_eye = batch["pose_eye"].to(device, non_blocking=True)
+        pose_valid = batch["pose_valid"].to(device, non_blocking=True)
         with torch.amp.autocast("cuda", enabled=use_amp and device.type == "cuda"):
             out = model(frames, run_stage2=False)
             l_txt = cosine_cubed_loss(out["text_raw"], s_text) if (use_txt and out["text_raw"] is not None) else torch.tensor(0.0, device=device)
             l_geo = soft_bce_loss(out["geo_logits"], c_geo) if (use_geo and out["geo_logits"] is not None) else torch.tensor(0.0, device=device)
             l_geo_cos = cosine_cubed_loss(out["geo_logits"], c_geo) if (use_geo and lambda_geo_cos > 0 and out["geo_logits"] is not None) else torch.tensor(0.0, device=device)
+            l_pose = (
+                masked_smooth_l1_loss(out["pose_aux"], pose_eye, pose_valid)
+                if (use_pose_aux and use_geo and lambda_pose > 0 and out["pose_aux"] is not None)
+                else torch.tensor(0.0, device=device)
+            )
             l_ort = model.bottleneck.ortho_loss() if mode == "rgb" else torch.tensor(0.0, device=device)
-            loss = l_txt + lambda_geo * l_geo + lambda_geo_cos * l_geo_cos + lambda_ortho * l_ort
+            loss = l_txt + lambda_geo * l_geo + lambda_geo_cos * l_geo_cos + lambda_pose * l_pose + lambda_ortho * l_ort
         totals.append(float(loss.item()))
         txts.append(float(l_txt.item()))
         geos.append(float(l_geo.item()))
         geo_coss.append(float(l_geo_cos.item()))
+        poses.append(float(l_pose.item()))
         orthos.append(float(l_ort.item()))
     mean_txt = float(np.mean(txts)) if txts else 0.0
     mean_geo_cos = float(np.mean(geo_coss)) if geo_coss else 0.0
@@ -268,6 +301,7 @@ def _eval_stage1(
         "l_text": mean_txt,
         "l_geo": float(np.mean(geos)) if geos else 0.0,
         "l_geo_cos": mean_geo_cos,
+        "l_pose": float(np.mean(poses)) if poses else 0.0,
         "l_ortho": float(np.mean(orthos)) if orthos else 0.0,
         "cos3": (1.0 - mean_txt) if (txts and use_txt) else 0.0,
         "cos3_geo": (1.0 - mean_geo_cos) if (geo_coss and use_geo and lambda_geo_cos > 0) else 0.0,
@@ -534,11 +568,19 @@ def _run_one(
     subjects = np.array(bundle["subjects"])
     s_text = bundle["S_text"].float()
     c_geo = bundle["C_geo"].float()
+    has_pose_aux = ("Pose_eye" in bundle) and ("Pose_valid" in bundle)
+    if has_pose_aux:
+        pose_eye = bundle["Pose_eye"].float()
+        pose_valid = bundle["Pose_valid"].float()
+    else:
+        pose_eye = torch.zeros((len(clip_ids), s_text.shape[1], 5), dtype=torch.float32)
+        pose_valid = torch.zeros((len(clip_ids), s_text.shape[1]), dtype=torch.float32)
 
     if args.max_clips > 0 and len(clip_ids) > args.max_clips:
         keep = np.arange(len(clip_ids))[: args.max_clips]
         splits, clip_ids, labels, subjects = splits[keep], clip_ids[keep], labels[keep], subjects[keep]
         s_text, c_geo = s_text[keep], c_geo[keep]
+        pose_eye, pose_valid = pose_eye[keep], pose_valid[keep]
 
     tr_m = splits == "Train"
     va_m = splits == "Validation"
@@ -546,10 +588,10 @@ def _run_one(
 
     faces_dir = args.faces_root / "faces_npz"
     existing_ids = _scan_existing_npz(faces_dir, expected_total=len(clip_ids))
-    ds_tr = ConceptVideoDataset(clip_ids[tr_m].tolist(), labels[tr_m].tolist(), subjects[tr_m].tolist(), s_text[tr_m], c_geo[tr_m], faces_dir, is_train=True, dual_train_views=args.dual_train_views, existing_ids=existing_ids)
-    ds_tr_eval = ConceptVideoDataset(clip_ids[tr_m].tolist(), labels[tr_m].tolist(), subjects[tr_m].tolist(), s_text[tr_m], c_geo[tr_m], faces_dir, is_train=False, existing_ids=existing_ids)
-    ds_va = ConceptVideoDataset(clip_ids[va_m].tolist(), labels[va_m].tolist(), subjects[va_m].tolist(), s_text[va_m], c_geo[va_m], faces_dir, is_train=False, existing_ids=existing_ids)
-    ds_te = ConceptVideoDataset(clip_ids[te_m].tolist(), labels[te_m].tolist(), subjects[te_m].tolist(), s_text[te_m], c_geo[te_m], faces_dir, is_train=False, existing_ids=existing_ids)
+    ds_tr = ConceptVideoDataset(clip_ids[tr_m].tolist(), labels[tr_m].tolist(), subjects[tr_m].tolist(), s_text[tr_m], c_geo[tr_m], pose_eye[tr_m], pose_valid[tr_m], faces_dir, is_train=True, dual_train_views=args.dual_train_views, existing_ids=existing_ids)
+    ds_tr_eval = ConceptVideoDataset(clip_ids[tr_m].tolist(), labels[tr_m].tolist(), subjects[tr_m].tolist(), s_text[tr_m], c_geo[tr_m], pose_eye[tr_m], pose_valid[tr_m], faces_dir, is_train=False, existing_ids=existing_ids)
+    ds_va = ConceptVideoDataset(clip_ids[va_m].tolist(), labels[va_m].tolist(), subjects[va_m].tolist(), s_text[va_m], c_geo[va_m], pose_eye[va_m], pose_valid[va_m], faces_dir, is_train=False, existing_ids=existing_ids)
+    ds_te = ConceptVideoDataset(clip_ids[te_m].tolist(), labels[te_m].tolist(), subjects[te_m].tolist(), s_text[te_m], c_geo[te_m], pose_eye[te_m], pose_valid[te_m], faces_dir, is_train=False, existing_ids=existing_ids)
 
     dl_tr = DataLoader(ds_tr, batch_size=args.batch_size, shuffle=True, num_workers=args.num_workers, pin_memory=(device.type == "cuda"), drop_last=False)
     dl_tr_eval = DataLoader(ds_tr_eval, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, pin_memory=(device.type == "cuda"))
@@ -570,6 +612,9 @@ def _run_one(
     s2_best_p = run_dir / "stage2_best.pt"
     scaler = torch.amp.GradScaler("cuda", enabled=(args.amp and device.type == "cuda"))
 
+    model.set_stage(1)
+    stage1_trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+
     # -------------------- STAGE 1: Visual + Disentangled Bottleneck --------------------
     if args.stage1_epochs > 0 and not (args.resume and s1_best_p.is_file()):
         model.set_stage(1)
@@ -587,12 +632,14 @@ def _run_one(
         for ep in ep1_bar:
             model.train()
             opt1.zero_grad()
-            ep_losses, ep_txts, ep_geos, ep_geo_coss = [], [], [], []
+            ep_losses, ep_txts, ep_geos, ep_geo_coss, ep_poses = [], [], [], [], []
             pbar = tqdm(dl_tr, desc=f"{run_name} | S1 Ep {ep:02d}/{args.stage1_epochs}", leave=False)
             for bi, batch in enumerate(pbar):
                 frames = batch["frames"].to(device, non_blocking=True)
                 s_txt_b = batch["s_text"].to(device, non_blocking=True)
                 c_geo_b = batch["c_geo"].to(device, non_blocking=True)
+                pose_b = batch["pose_eye"].to(device, non_blocking=True)
+                pvalid_b = batch["pose_valid"].to(device, non_blocking=True)
                 with torch.amp.autocast("cuda", enabled=(args.amp and device.type == "cuda")):
                     out = model(frames, run_stage2=False)
                     l_txt = (
@@ -607,8 +654,13 @@ def _run_one(
                         if (use_geo_b and args.lambda_geo_cos > 0)
                         else torch.tensor(0.0, device=device)
                     )
+                    l_pose = (
+                        masked_smooth_l1_loss(out["pose_aux"], pose_b, pvalid_b)
+                        if (has_pose_aux and use_geo_b and args.lambda_pose > 0 and out["pose_aux"] is not None)
+                        else torch.tensor(0.0, device=device)
+                    )
                     l_ort = model.bottleneck.ortho_loss() if args.mode == "rgb" else torch.tensor(0.0, device=device)
-                    loss = l_txt + args.lambda_geo * l_geo + args.lambda_geo_cos * l_geo_cos + args.lambda_ortho * l_ort
+                    loss = l_txt + args.lambda_geo * l_geo + args.lambda_geo_cos * l_geo_cos + args.lambda_pose * l_pose + args.lambda_ortho * l_ort
                     loss_scaled = loss / max(args.grad_accum, 1)
 
                 scaler.scale(loss_scaled).backward()
@@ -616,6 +668,7 @@ def _run_one(
                 ep_txts.append(float(l_txt.item()))
                 ep_geos.append(float(l_geo.item()))
                 ep_geo_coss.append(float(l_geo_cos.item()))
+                ep_poses.append(float(l_pose.item()))
                 if (bi + 1) % args.grad_accum == 0 or (bi + 1) == len(dl_tr):
                     scaler.step(opt1)
                     scaler.update()
@@ -628,6 +681,7 @@ def _run_one(
             tr_l_text = float(np.mean(ep_txts))
             tr_l_geo = float(np.mean(ep_geos))
             tr_l_geo_cos = float(np.mean(ep_geo_coss))
+            tr_l_pose = float(np.mean(ep_poses))
             val_s1 = _eval_stage1(
                 model,
                 dl_va,
@@ -635,7 +689,9 @@ def _run_one(
                 args.mode,
                 args.lambda_geo,
                 args.lambda_geo_cos,
+                args.lambda_pose,
                 args.lambda_ortho,
+                has_pose_aux,
                 args.amp,
                 desc=f"{run_name} | S1 Val",
             )
@@ -649,10 +705,12 @@ def _run_one(
                 cos_g=f"{val_s1['cos3_geo']:.3f}",
                 best=f"{best_s1:.4f}",
             )
+            pose_str = f", pose={tr_l_pose:.4f}" if has_pose_aux else ""
+            val_pose_str = f", pose={val_s1['l_pose']:.4f}" if has_pose_aux else ""
             print(
                 f"[{run_name}] Stage 1 Ep {ep:02d}/{args.stage1_epochs} | "
-                f"tr={tr_loss:.4f} (txt={tr_l_text:.4f}, geo_bce={tr_l_geo:.4f}, geo_cos={tr_l_geo_cos:.4f}) | "
-                f"val={val_s1['total']:.4f} (cos3_txt={val_s1['cos3']:.4f}, cos3_geo={val_s1['cos3_geo']:.4f}, geo_bce={val_s1['l_geo']:.4f}, ortho={val_s1['l_ortho']:.4f})"
+                f"tr={tr_loss:.4f} (txt={tr_l_text:.4f}, geo_bce={tr_l_geo:.4f}, geo_cos={tr_l_geo_cos:.4f}{pose_str}) | "
+                f"val={val_s1['total']:.4f} (cos3_txt={val_s1['cos3']:.4f}, cos3_geo={val_s1['cos3_geo']:.4f}, geo_bce={val_s1['l_geo']:.4f}{val_pose_str}, ortho={val_s1['l_ortho']:.4f})"
             )
 
             if args.time_budget_hours > 0 and (time.time() - t_start) / 3600.0 >= args.time_budget_hours:
@@ -700,7 +758,8 @@ def _run_one(
                 m_out = model.motif_head(c_b)
                 logits = m_out["logits"] + prior_bias
                 loss = (
-                    F.cross_entropy(logits, yb)
+                    F.cross_entropy(logits, yb, label_smoothing=args.label_smoothing)
+                    + args.lambda_emd * ordinal_emd_loss(logits, yb)
                     + args.lambda_l1 * model.motif_head.l1_weight_penalty()
                     + args.lambda_sparse * model.motif_head.sparse_act_penalty(m_out["z"])
                 )
@@ -711,7 +770,7 @@ def _run_one(
 
             tr_loss = float(np.mean(ep_losses))
             val_m, _, _ = _evaluate_stage2_cached(model, va_cache, device)
-            sel_score = val_m["acc_pct"] + 10.0 * val_m["macro_f1"]
+            sel_score = val_m["acc_pct"] + 15.0 * val_m["macro_f1"] + 10.0 * val_m["qwk"]
             if sel_score >= best_score:
                 best_score = sel_score
                 best_ep = ep
@@ -752,7 +811,8 @@ def _run_one(
                     m_out = model.motif_head(c_seq.detach())
                     logits = m_out["logits"] + prior_bias
                     loss = (
-                        F.cross_entropy(logits, yb)
+                        F.cross_entropy(logits, yb, label_smoothing=args.label_smoothing)
+                        + args.lambda_emd * ordinal_emd_loss(logits, yb)
                         + args.lambda_l1 * model.motif_head.l1_weight_penalty()
                         + args.lambda_sparse * model.motif_head.sparse_act_penalty(m_out["z"])
                     )
@@ -765,7 +825,7 @@ def _run_one(
 
             tr_loss = float(np.mean(ep_losses))
             val_m, _, _ = evaluate_stage2(model, dl_va, device, use_amp=args.amp, desc=f"{run_name} | S2 Val")
-            sel_score = val_m["acc_pct"] + 10.0 * val_m["macro_f1"]
+            sel_score = val_m["acc_pct"] + 15.0 * val_m["macro_f1"] + 10.0 * val_m["qwk"]
             if sel_score >= best_score:
                 best_score = sel_score
                 best_ep = ep
@@ -795,14 +855,17 @@ def _run_one(
     if te_exp is not None:
         (run_dir / "test_explanations_2d.json").write_text(json.dumps(te_exp, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    trainable_params = sum(p.numel() for n, p in model.named_parameters() if not n.startswith("visual_branch.visual.") or args.vit_mode == "full")
+    trainable_params = int(stage1_trainable_params + sum(p.numel() for p in model.motif_head.parameters()))
+    g_txt, g_geo = model.motif_head.branch_gates()
     summary = {
         "run_name": run_name,
         "protocol": split_tag,
         "mode": args.mode,
+        "vit_mode": args.vit_mode,
         "seed": seed,
         "best_epoch": best_ep,
-        "trainable_params": int(trainable_params),
+        "trainable_params": trainable_params,
+        "branch_gates": {"g_text": round(g_txt, 4), "g_geo": round(g_geo, 4)},
         "val": val_m,
         "test": test_m,
         "val_final": val_final_m,
@@ -810,8 +873,8 @@ def _run_one(
     }
     done_file.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
     print(
-        f"[{run_name}] DONE | best@ep{best_ep} | Test Acc={test_m['acc_pct']:.2f}% | "
-        f"F1={test_m['macro_f1']:.4f} | QWK={test_m['qwk']:.4f} | 0<->3={test_m['extreme_jumps_0_3']}"
+        f"[{run_name}] DONE | best@ep{best_ep} | gates=(txt:{g_txt:.2f}, geo:{g_geo:.2f}) | "
+        f"Test Acc={test_m['acc_pct']:.2f}% | F1={test_m['macro_f1']:.4f} | QWK={test_m['qwk']:.4f} | 0<->3={test_m['extreme_jumps_0_3']}"
     )
     return summary
 
@@ -825,7 +888,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--folds", type=int, nargs="+", default=[0, 1, 2, 3, 4])
     ap.add_argument("--seeds", type=int, nargs="+", default=[42, 123, 2024])
     ap.add_argument("--mode", choices=["rgb", "hybrid", "text_only", "geo_only"], default="rgb")
-    ap.add_argument("--vit-mode", choices=["frozen", "full"], default="frozen")
+    ap.add_argument("--vit-mode", choices=["frozen", "last2", "last4", "full"], default="frozen")
     ap.add_argument("--stage1-epochs", type=int, default=12)
     ap.add_argument("--stage2-epochs", type=int, default=30)
     ap.add_argument("--batch-size", type=int, default=8)
@@ -840,7 +903,10 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--lr-motif", type=float, default=5e-3)
     ap.add_argument("--lambda-geo", type=float, default=5.0, help="Weight for Stage-1 soft_bce_loss so sparse 50-dim FINCH soft-BCE (~0.12) balances cosine_cubed_loss (~1.0)")
     ap.add_argument("--lambda-geo-cos", type=float, default=0.5, help="Auxiliary masked cosine-cubed weight on geo_logits to align clip-to-clip geometric variance under sparse targets")
+    ap.add_argument("--lambda-pose", type=float, default=0.3, help="Train-only Stage-1 Smooth-L1 weight for continuous Head-Pose/EAR/MAR regression when Pose_eye is cached")
     ap.add_argument("--lambda-ortho", type=float, default=0.1)
+    ap.add_argument("--lambda-emd", type=float, default=1.0, help="Stage-2 Ordinal EMD loss weight over ordered classes 0 < 1 < 2 < 3")
+    ap.add_argument("--label-smoothing", type=float, default=0.05)
     ap.add_argument("--lambda-l1", type=float, default=2e-4)
     ap.add_argument("--lambda-sparse", type=float, default=1e-4)
     ap.add_argument("--logit-adjust", type=float, default=0.0)
