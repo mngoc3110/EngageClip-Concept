@@ -215,29 +215,45 @@ def _extract_clip_window_embeddings(
     device: torch.device,
     batch_size: int = 32,
     desc: str = "CLIP embeddings",
+    cache_path: Path | None = None,
 ) -> torch.Tensor:
-    mean_t = torch.tensor(CLIP_MEAN, dtype=torch.float32, device=device).view(1, 3, 1, 1)
-    std_t = torch.tensor(CLIP_STD, dtype=torch.float32, device=device).view(1, 3, 1, 1)
+    cached: dict[str, torch.Tensor] = {}
+    if cache_path is not None and cache_path.is_file():
+        print(f"[CLIP] Đọc cache CLIP từ {cache_path} ...")
+        loaded = torch.load(cache_path, map_location="cpu", weights_only=False)
+        if int(loaded.get("num_windows", -1)) == num_windows:
+            cached = loaded.get("clips", {})
 
-    all_embs: list[torch.Tensor] = []
-    for start in tqdm(range(0, len(clip_ids), batch_size), desc=desc):
-        batch_ids = clip_ids[start : start + batch_size]
-        arrs = [_read_npz_frames(faces_dir / f"{cid}.npz") for cid in batch_ids]
-        vids = torch.from_numpy(np.stack(arrs, axis=0)).permute(0, 1, 4, 2, 3)  # (B, T_f, 3, H, W)
-        B, T_f, C, H, W = vids.shape
-        x = vids.reshape(B * T_f, C, H, W).to(device, dtype=torch.float32).div_(255.0)
-        if (H, W) != (224, 224):
-            x = F.interpolate(x, size=(224, 224), mode="bilinear", align_corners=False)
-        x = (x - mean_t) / std_t
+    missing_ids = [cid for cid in clip_ids if cid not in cached]
+    if missing_ids:
+        mean_t = torch.tensor(CLIP_MEAN, dtype=torch.float32, device=device).view(1, 3, 1, 1)
+        std_t = torch.tensor(CLIP_STD, dtype=torch.float32, device=device).view(1, 3, 1, 1)
 
-        feats = F.normalize(clip_model.encode_image(x).float(), dim=-1).reshape(B, T_f, -1)
-        if T_f % num_windows == 0:
-            win = feats.reshape(B, num_windows, T_f // num_windows, -1).mean(dim=2)
-        else:
-            win = F.adaptive_avg_pool1d(feats.permute(0, 2, 1), output_size=num_windows).permute(0, 2, 1)
-        win = F.normalize(win, dim=-1)
-        all_embs.append(win.cpu())
-    return torch.cat(all_embs, dim=0)  # (N, T_win, 512)
+        for start in tqdm(range(0, len(missing_ids), batch_size), desc=desc):
+            batch_ids = missing_ids[start : start + batch_size]
+            arrs = [_read_npz_frames(faces_dir / f"{cid}.npz") for cid in batch_ids]
+            vids = torch.from_numpy(np.stack(arrs, axis=0)).permute(0, 1, 4, 2, 3)  # (B, T_f, 3, H, W)
+            B, T_f, C, H, W = vids.shape
+            x = vids.reshape(B * T_f, C, H, W).to(device, dtype=torch.float32).div_(255.0)
+            if (H, W) != (224, 224):
+                x = F.interpolate(x, size=(224, 224), mode="bilinear", align_corners=False)
+            x = (x - mean_t) / std_t
+
+            feats = F.normalize(clip_model.encode_image(x).float(), dim=-1).reshape(B, T_f, -1)
+            if T_f % num_windows == 0:
+                win = feats.reshape(B, num_windows, T_f // num_windows, -1).mean(dim=2)
+            else:
+                win = F.adaptive_avg_pool1d(feats.permute(0, 2, 1), output_size=num_windows).permute(0, 2, 1)
+            win = F.normalize(win, dim=-1).half().cpu()
+            for idx_b, cid in enumerate(batch_ids):
+                cached[cid] = win[idx_b]
+
+        if cache_path is not None:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            print(f"[CLIP] Lưu cache CLIP ra {cache_path} ...")
+            torch.save({"num_windows": num_windows, "clips": cached}, cache_path)
+
+    return torch.stack([cached[cid].float() for cid in clip_ids], dim=0)  # (N, T_win, 512)
 
 
 def _submodular_scores(scores_tr: np.ndarray, labels_tr: np.ndarray, kappa: float = 0.05) -> np.ndarray:
@@ -501,6 +517,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--device", type=str, default="auto")
     ap.add_argument("--batch-size", type=int, default=32)
     ap.add_argument("--max-clips", type=int, default=0)
+    ap.add_argument("--clip-cache", type=Path, default=None, help="Shared clip_face_cache.pt across CV5 folds (fp16)")
     ap.add_argument("--geom-cache", type=Path, default=None, help="Shared geom_raw_cache.pt across folds")
     ap.add_argument("--face-landmarker-task", type=Path, default=None)
     args = ap.parse_args(argv)
@@ -559,7 +576,14 @@ def main(argv: list[str] | None = None) -> None:
         # Encode video window features with frozen CLIP
         stage_bar.set_postfix_str("4/9 Trích CLIP Embeddings")
         vis_face = _extract_clip_window_embeddings(
-            clip_model, clip_ids, args.faces_root / "faces_npz", args.num_windows, device, args.batch_size, desc="CLIP Face Embeddings"
+            clip_model,
+            clip_ids,
+            args.faces_root / "faces_npz",
+            args.num_windows,
+            device,
+            args.batch_size,
+            desc="CLIP Face Embeddings",
+            cache_path=args.clip_cache,
         )
         if args.ctx_faces_root is not None:
             vis_ctx = _extract_clip_window_embeddings(
