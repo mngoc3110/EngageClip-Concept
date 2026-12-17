@@ -50,7 +50,7 @@ Dùng trực tiếp đặc trưng khái niệm chuẩn offline (CLIP `S_text` + 
 | **v2** | `813ddf1`..`f2562f9` | Sửa `batch_first=False` + L2-norm đầu vào cổ chai (`×10`) + `proj_geo.bias=-3.0` + `λ_geo=5.0, λ_geo_cos=0.5` + `lr_temporal=2e-4` (`Sequential CBM`, `ViT frozen`) | Official (s42) | 38.95M | **65.65** *(Val 66.57)* | 0.4983 | **0.6971** | **86** | **Bước ngoặt:** Vượt EmotiW Official (`+3.65%`), EngageNet MARLIN (`+0.45%`), toàn bộ baseline MARLIN tái lập (`+0.65%`), QWK đạt kỷ lục dự án `0.6971`. |
 | **v3** | `cb0fa0b` | `Sequential CBM` + Mở khóa **`last4` ViT** + Nhánh phụ **`Pose_eye` Smooth-L1** (`yaw, pitch, roll, EAR, MAR`) ở Stage 1 + **`MoTIF` Branch Gates** + **`Ordinal EMD Loss`** ở Stage 2 | CV5 `3:1:1` (Fold 0–3; Fold 4 đang chạy) | 67.70M | **60.75** *(TB 4 fold: 62.71 / 61.61 / 56.83 / 61.84)* | **0.4882** | **0.6395** | 103 *(TB)* | Thuần RGB **vượt trần Offline `text+geo` cùng 4 fold** (`60.75%` vs `60.31%`, QWK `0.6395` vs `0.6040`). Tuy nhiên bị khóa ở trần ~61–62% do nhánh Visual chưa từng học từ nhãn `y`. |
 | **v4** | `7ad2e3b` | **`Joint CBM` (Stage 3, 1-view, `α=0.5`, 8 ep)** + Đưa trực tiếp **5 khái niệm `[Pose]` liên tục** vào `MoTIF` (`--motif-pose`), nạp `stage1_best.pt` từ `v3` | CV5 Fold 0 (`s42`, `best@ep5`) | 67.70M | **68.07** *(S2: 64.51; +5.36% vs v3!)* | **0.5969** *(+0.120!)* | **0.8000** *(+0.147!)* | **27** *(-82% lỗi!)* | **ĐỘT PHÁ LỚN:** Nhảy vọt toàn diện trên mọi chỉ số (`UAR=0.5836, MAE=0.4969, ECE=0.0641`), giữ độ trung thực khái niệm gần như nguyên vẹn (`cos3_txt` Val `0.5338→0.5141`, Test `0.5395`)! |
-| **v4.1** | `7ad2e3b` | **`Joint CBM` bản bung lực giống EngageCLIP:** bật **`--dual-train-views`** (2 view/clip) + `10 ep` Stage 3 + `α=0.3` + `lr_s3_vision=1e-5` | CV5 `3:1:1` (Fold 0–1, rồi 2–4) | 67.70M | *Chuẩn bị chạy* | *Chuẩn bị chạy* | *Chuẩn bị chạy* | *Chuẩn bị chạy* | Khai thác đủ 2 view lệch pha giống EngageCLIP để chống overfit sau Ep 5 và đẩy vượt mốc `70.71%`. |
+| **v4.1** | `7ad2e3b` | **`Joint CBM` 2-view an toàn (`v4.1-safe`):** bật **`--dual-train-views`** (2 view/clip giống EngageCLIP) + `8 ep` Stage 3 + `α=0.5` + `lr_s3_vision=5e-6` + `--motif-pose` | CV5 `3:1:1` *(Fold 2 xong; Fold 3 đang Ep 3/8)* | 67.70M | **66.28** *(Fold 2: ΔS3 **+12.06%**, +9.45% vs v3!)* | **0.5979** *(+0.119!)* | **0.7780** *(+0.204!)* | **7** *(-92.3% lỗi!)* | **ĐỘT PHÁ CỰC MẠNH TRÊN FOLD KHÓ NHẤT:** Kéo Fold 2 từ `56.83% → 66.28%`, `QWK 0.574 → 0.778`, lỗi `0↔3` chỉ còn **7/2.180 clip (0.32%)**! Fold 3 Ep 1 đã nhảy Val `+7.40%` (`59.94% → 67.34%`). |
 
 ---
 
@@ -93,4 +93,12 @@ Dùng trực tiếp đặc trưng khái niệm chuẩn offline (CLIP `S_text` + 
   - *Val Sau Stage 3 (`best@ep5`):* `cos3_txt = 0.5141` (`-0.0197`), `cos3_geo = 0.2481` (`-0.0185`), `geo_bce = 0.1453` (`+0.0027`), `pose_l1 = 0.2147` (`+0.0160`)
   - *Test Sau Stage 3 (`best@ep5`):* `cos3_txt = 0.5395`, `cos3_geo = 0.2292`, `geo_bce = 0.1468`, `pose_l1 = 0.3060`
   - **Kết luận khoa học:** Độ trung thực khái niệm chỉ dao động dưới `~0.02`, trong khi Test Acc nhảy `+5.36%`, Macro-F1 nhảy `+0.1197`, **QWK đạt `0.8000`** (`+0.1469`), và lỗi nhảy cực đoan `0↔3` giảm **82%** (`150 → 27`)!
+
+### 4.2. Kết quả `v4.1` (`2-view`, `α=0.5`, `8 ep`) trên CV5
+
+| Fold | Phiên bản đối chiếu (`v3` / Stage 2) | `v4.1` Best Ep | Gates `(txt, geo, pose)` | Val Acc (%) | **Test Acc (%)** | **Test F1** | **Test QWK** | Lỗi `0↔3` | Concept Fidelity Val `(Trước → Sau)` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **Fold 2** (`s44`) | `v3`: `56.83%` / `F1 0.479` / `QWK 0.574` / `0↔3=91`<br>S2: `54.22%` / `0↔3=107` | ep 5 | `(0.98, 1.28, 0.98)` | **67.78** *(F1 0.618, QWK 0.748)* | **66.28** *(ΔS3 **+12.06%**, **+9.45%** vs v3)* | **0.5979** *(+0.119)* | **0.7780** *(+0.204)* | **7** *(-92.3%!)* | `cos3_txt`: `0.5918 → 0.5571`<br>`cos3_geo`: `0.2413 → 0.2235`<br>`geo_bce`: `0.1645 → 0.1665`<br>`pose`: `0.1803 → 0.1868` |
+| **Fold 3** (`s45`) | `v3`: `61.84%` / S2: `Val 59.94%, Test 61.68%` | *đang Ep 3/8 (best@1)* | — | **67.34** *(+7.40% ngay Ep 1, QWK 0.732)* | *đang chạy...* | *...* | *...* | *...* | Ep 3 `pose=0.1587` *(tốt hơn cả trước S3 `0.1680`!)* |
+
 
