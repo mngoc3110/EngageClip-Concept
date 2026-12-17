@@ -15,10 +15,10 @@ Kết hợp **Nhánh Visual của EngageCLIP** (`CLIP ViT-B/32 + CTA/IIA + VPLM 
 
 ---
 
-## 2. Phương án 1 (mặc định) vs Phương án 2 (mở rộng thân trên)
+## 2. Phương án 1 (thuần ảnh mặt) vs Phiên bản `v5` (Dual-Stream Mặt + Thân trên)
 
-- **Phương án 1 (mặc định — chạy ngay trên bộ `224×224` MTCNN sẵn có):** Khóa `object_context` về nhóm `near_face` (`glasses`, `headphones`, `hand on chin`, `hand covering face`, `hand near mouth`) cộng toàn bộ các cặp và hành vi vùng mặt (`face`). Bảo đảm so sánh sòng phẳng dữ liệu đầu vào 1-v-1 với EngageCLIP gốc.
-- **Phương án 2 (mở rộng — tùy chọn truyền `--ctx-faces-root`):** Chạy `scripts/prepare_upper_body_crops.py` để trích khung hình mở rộng `1,8×` quanh vùng mặt từ video gốc, tự động kích hoạt thêm nhóm `upper_body` (`phone`, `notebook`, `open book`, `pen`, `head: resting on desk`, ...).
+- **Phương án 1 (ảnh mặt `224×224` MTCNN sẵn có — `v1 → v4.1`):** Khóa `object_context` về nhóm `near_face` (`glasses`, `headphones`, `hand on chin`, `hand covering face`, `hand near mouth`) cộng toàn bộ các cặp và hành vi vùng mặt (`face`).
+- **Phiên bản `v5` (Dual-Stream Mặt + Thân trên — truyền `--ctx-faces-root`, KHÔNG TTA, 100% giải thích nội tại):** Chạy `scripts/prepare_upper_body_crops.py` để trích khung vuông thân trên + bàn học đồng bộ 2-view từ video gốc; mở khóa toàn bộ 13 khái niệm `upper_body` (`phone`, `holding phone`, `notebook`, `open book`, `pen`, `cup`, `bottle`, `empty chair`, `another person`, `head: resting on desk`, `hand: writing notes`, `posture: upright still <-> leaning back`, `body: leaning forward`); tích hợp **Shared-ViT Body Stream**, **FINCH sạch danh tính (`--clip-delta-roi`)**, cờ `[Pose] face_absent_ratio` (`--use-miss-cue`), **MoTIF Pairwise Factorization Machine thưa (`--pairwise-rank 8`)** xuất `top3_concept_pairs`, và **Stage-3 Weight EMA (`--ema-decay 0.995`)**.
 
 ---
 
@@ -146,9 +146,24 @@ python scripts/train_engageclip_concept.py \
   --stage1-epochs 10 --stage2-epochs 30 --stage3-epochs 8 --alpha-concept 0.5 \
   --batch-size 8 --grad-accum 4 --no-dual-train-views --amp --resume \
   --version-tag v4_joint_cbm_pose
+# EngageCLIP-Concept v5 (Dual-Stream Face + Upper-Body, Clean FINCH, Exact Pairwise MoTIF, EMA, KHÔNG TTA)
+python scripts/train_engageclip_concept.py \
+  --faces-root /path/to/engageclip_faces \
+  --ctx-faces-root /path/to/upper_body_crops \
+  --concepts-cache ./cv5_v5_cache \
+  --out-dir ./runs_cv5_v5_f0 \
+  --protocol cv5 --folds 0 --seeds 42 \
+  --mode rgb --vit-mode last4 \
+  --motif-pose --use-miss-cue \
+  --pairwise-rank 8 --lambda-pair 1e-4 \
+  --vis-dropout 0.20 --concept-dropout 0.15 \
+  --ema-decay 0.995 --alpha-concept 0.35 \
+  --stage1-epochs 10 --stage2-epochs 30 --stage3-epochs 8 \
+  --batch-size 8 --grad-accum 4 --dual-train-views --amp --resume \
+  --version-tag v5_dual_body_cleanfinch_pair_ema
 ```
 
-Toàn bộ lịch sử thay đổi và kết quả đối chiếu từ `v1` → `v4` được lưu đầy đủ tại [docs/EXPERIMENTS_LOG.md](docs/EXPERIMENTS_LOG.md).
+Toàn bộ lịch sử thay đổi và kết quả đối chiếu từ `v1` → `v5` được lưu đầy đủ tại [docs/EXPERIMENTS_LOG.md](docs/EXPERIMENTS_LOG.md).
 
 Chuyển `--mode` để chạy đầy đủ bộ ablation:
 - `rgb`: Suy luận thuần RGB qua `(W_text, W_geo)` — so sánh 1-v-1 với EngageCLIP gốc.

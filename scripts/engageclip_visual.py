@@ -71,6 +71,8 @@ class EngageCLIPVisualConfig:
     cta_heads: int = 12
     temporal_heads: int = 8
     temporal_layers: int = 1
+    use_body: bool = False         # V5 Dual-Stream: shared CLIP ViT-B/32 + lightweight body MIT head
+    body_temporal_layers: int = 2
 
 
 class QuickGELU(nn.Module):
@@ -164,6 +166,17 @@ class EngageCLIPVisualBranch(nn.Module):
         else:
             self.time_embed = None
             self.temporal_head = None
+
+        # Optional V5 Upper-Body temporal head (shares `self.visual` ViT-B/32 without extra CTA/VPLM tokens)
+        if self.cfg.use_body:
+            self.body_temporal_head: MultiframeIntegrationTransformer | None = MultiframeIntegrationTransformer(
+                embed_dim=self.embed_dim,
+                num_frames=self.cfg.num_frames,
+                num_heads=self.cfg.temporal_heads,
+                num_layers=max(int(self.cfg.body_temporal_layers), 1),
+            )
+        else:
+            self.body_temporal_head = None
 
         # Cross-frame message token + VPLM (LFP + GVP)
         self.cta_blocks: nn.ModuleList | None = None
@@ -316,6 +329,73 @@ class EngageCLIPVisualBranch(nn.Module):
         if self.temporal_head is not None:
             return self.temporal_head(h_cls, return_seq=True)
         return h_cls
+
+    def _first_trainable_vit_block(self) -> int:
+        stem_params = [
+            self.visual.conv1.weight,
+            self.visual.class_embedding,
+            self.visual.positional_embedding,
+            *self.visual.ln_pre.parameters(),
+        ]
+        if any(p.requires_grad for p in stem_params):
+            return 0
+        for idx, blk in enumerate(self.visual.transformer.resblocks):
+            if any(p.requires_grad for p in blk.parameters()):
+                return idx
+        return self.num_layers
+
+    def encode_body_sequence(self, frames_body: torch.Tensor) -> torch.Tensor:
+        """Encode upper-body `(B, T_f, 3, H, W)` through shared ViT-B/32 (50 tokens/frame) + body MIT head."""
+        B, T, C, H, W = frames_body.shape
+        first_grad_idx = self._first_trainable_vit_block()
+        use_prefix_nograd = (not frames_body.requires_grad) and (first_grad_idx > 0)
+
+        def _run_stem_and_prefix(inp: torch.Tensor) -> torch.Tensor:
+            x0 = inp.reshape(B * T, C, H, W)
+            x0 = self.visual.conv1(x0)
+            x0 = x0.reshape(B * T, self.vision_width, -1).permute(0, 2, 1)
+            cls_tok = self.visual.class_embedding.to(x0.dtype).view(1, 1, -1).expand(B * T, 1, -1)
+            x0 = torch.cat([cls_tok, x0], dim=1)
+            x0 = x0 + self.visual.positional_embedding.to(x0.dtype).unsqueeze(0)
+            x0 = self.visual.ln_pre(x0)
+            for l_idx in range(first_grad_idx):
+                blk = self.visual.transformer.resblocks[l_idx]
+                x0 = self._run_resblock_attn(blk, x0)
+                x0 = self._run_resblock_mlp(blk, x0)
+            return x0
+
+        if use_prefix_nograd:
+            with torch.no_grad():
+                x = _run_stem_and_prefix(frames_body)
+            x = x.detach()
+        else:
+            x = _run_stem_and_prefix(frames_body)
+
+        for l_idx in range(first_grad_idx, self.num_layers):
+            blk = self.visual.transformer.resblocks[l_idx]
+            x = self._run_resblock_attn(blk, x)
+            x = self._run_resblock_mlp(blk, x)
+
+        cls_post = self.visual.ln_post(x[:, 0, :])
+        if self.visual.proj is not None:
+            h_cls = cls_post @ self.visual.proj.to(cls_post.dtype)
+        else:
+            h_cls = cls_post
+        h_cls = h_cls.reshape(B, T, self.embed_dim)
+
+        if self.body_temporal_head is not None:
+            return self.body_temporal_head(h_cls, return_seq=True)
+        return h_cls
+
+    def encode_body_windows(self, frames_body: torch.Tensor, num_windows: int | None = None) -> torch.Tensor:
+        """Pool upper-body frame embeddings `(B, T_f, D')` into `(B, num_windows, D')`."""
+        w = int(num_windows or self.cfg.num_windows)
+        seq = self.encode_body_sequence(frames_body)  # (B, T_f, D')
+        B, T_f, D = seq.shape
+        if T_f % w == 0:
+            return seq.reshape(B, w, T_f // w, D).mean(dim=2)
+        pooled = F.adaptive_avg_pool1d(seq.permute(0, 2, 1), output_size=w)
+        return pooled.permute(0, 2, 1)
 
     def encode_video_windows(self, frames: torch.Tensor, num_windows: int | None = None) -> torch.Tensor:
         """Pool frame embeddings `(B, T_f, D')` into `(B, num_windows, D')`."""

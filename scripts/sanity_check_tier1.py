@@ -73,10 +73,17 @@ def _run_probe(
     l1_w: float,
     tag: str,
     seed: int,
+    pairwise_rank: int = 0,
 ) -> dict:
     torch.manual_seed(seed)
     device = torch.device("mps" if torch.backends.mps.is_available() else ("cuda" if torch.cuda.is_available() else "cpu"))
-    head = MoTIFTemporalHead(num_concepts=x_tr.shape[-1], num_classes=4, init_tau=1.0, learn_tau=True).to(device)
+    head = MoTIFTemporalHead(
+        num_concepts=x_tr.shape[-1],
+        num_classes=4,
+        init_tau=1.0,
+        learn_tau=True,
+        pairwise_rank=pairwise_rank,
+    ).to(device)
     opt = torch.optim.AdamW(head.parameters(), lr=lr, weight_decay=1e-4)
 
     dl_tr = DataLoader(TensorDataset(x_tr, y_tr), batch_size=64, shuffle=True)
@@ -91,7 +98,12 @@ def _run_probe(
             xb, yb = xb.to(device), yb.to(device)
             opt.zero_grad()
             out = head(xb)
-            loss = F.cross_entropy(out["logits"], yb) + l1_w * head.l1_weight_penalty() + 1e-4 * head.sparse_act_penalty(out["z"])
+            loss = (
+                F.cross_entropy(out["logits"], yb)
+                + l1_w * head.l1_weight_penalty()
+                + l1_w * head.l1_pair_penalty()
+                + 1e-4 * head.sparse_act_penalty(out["z"])
+            )
             loss.backward()
             opt.step()
             tot_loss += float(loss.item()) * len(yb)
@@ -149,6 +161,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--epochs", type=int, default=40)
     ap.add_argument("--lr", type=float, default=8e-3)
     ap.add_argument("--l1-w", type=float, default=5e-4)
+    ap.add_argument("--pairwise-rank", type=int, default=0, help="Optional pairwise FM rank for probe (e.g. 8 for V5)")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--out-json", type=Path, default=None)
     args = ap.parse_args(argv)
@@ -162,6 +175,8 @@ def main(argv: list[str] | None = None) -> None:
     s_text = bundle["S_text"].float()
     c_geo = bundle["C_geo"].float()
     r_miss = bundle["R_miss"].float()
+    if r_miss.ndim == 2:
+        r_miss = r_miss.unsqueeze(-1)
     geo_all = torch.cat([c_geo, r_miss], dim=-1)
 
     tr = splits == "Train"
@@ -184,20 +199,43 @@ def main(argv: list[str] | None = None) -> None:
     xc_te = torch.cat([xt_te, xg_te], dim=-1)
 
     t_names = list(bundle["concept_names_text"])
+    t_scopes = list(bundle.get("concept_scopes_text", ["face"] * len(t_names)))
     g_names = list(bundle["concept_names_geo"]) + ["geo:missing_face_ratio"]
 
-    mode_specs = [
-        ("text_only", xt_tr, xt_va, xt_te, t_names),
-        ("geo_only", xg_tr, xg_va, xg_te, g_names),
-        ("text+geo", xc_tr, xc_va, xc_te, t_names + g_names),
-    ]
+    mode_specs: list[tuple[str, torch.Tensor, torch.Tensor, torch.Tensor, list[str]]] = []
+    body_idx = [i for i, sc in enumerate(t_scopes) if sc == "upper_body"]
+    face_idx = [i for i, sc in enumerate(t_scopes) if sc != "upper_body"]
+    if body_idx and face_idx:
+        mode_specs.append(("text_face", xt_tr[:, :, face_idx], xt_va[:, :, face_idx], xt_te[:, :, face_idx], [t_names[i] for i in face_idx]))
+        mode_specs.append(("text_body", xt_tr[:, :, body_idx], xt_va[:, :, body_idx], xt_te[:, :, body_idx], [t_names[i] for i in body_idx]))
+    mode_specs.extend(
+        [
+            ("text_only", xt_tr, xt_va, xt_te, t_names),
+            ("geo_only", xg_tr, xg_va, xg_te, g_names),
+            ("text+geo", xc_tr, xc_va, xc_te, t_names + g_names),
+        ]
+    )
+    if "Pose_eye" in bundle:
+        xp_tr, xp_va, xp_te = norm_split(bundle["Pose_eye"].float())
+        p_names = ["pose:yaw", "pose:pitch", "pose:roll", "pose:EAR", "pose:MAR"]
+        mode_specs.append(
+            (
+                "txt+geo+p",
+                torch.cat([xc_tr, xp_tr], dim=-1),
+                torch.cat([xc_va, xp_va], dim=-1),
+                torch.cat([xc_te, xp_te], dim=-1),
+                t_names + g_names + p_names,
+            )
+        )
+
     results = []
-    modes_bar = tqdm(mode_specs, desc="Kiểm định Tầng 1 (3 chế độ)")
+    modes_bar = tqdm(mode_specs, desc=f"Kiểm định Tầng 1 ({len(mode_specs)} chế độ)")
     for tag, x_tr, x_va, x_te, names in modes_bar:
         res = _run_probe(
             x_tr, labels[tr], x_va, labels[va], x_te, labels[te],
             subj_te=subjects[te], concept_names=names,
             epochs=args.epochs, lr=args.lr, l1_w=args.l1_w, tag=tag, seed=args.seed,
+            pairwise_rank=args.pairwise_rank,
         )
         results.append(res)
         tm = res["test"]

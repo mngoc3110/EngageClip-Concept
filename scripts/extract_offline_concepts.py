@@ -216,6 +216,7 @@ def _extract_clip_window_embeddings(
     batch_size: int = 32,
     desc: str = "CLIP embeddings",
     cache_path: Path | None = None,
+    fallback_dir: Path | None = None,
 ) -> torch.Tensor:
     cached: dict[str, torch.Tensor] = {}
     if cache_path is not None and cache_path.is_file():
@@ -225,13 +226,20 @@ def _extract_clip_window_embeddings(
             cached = loaded.get("clips", {})
 
     missing_ids = [cid for cid in clip_ids if cid not in cached]
+    fallback_cnt = 0
     if missing_ids:
         mean_t = torch.tensor(CLIP_MEAN, dtype=torch.float32, device=device).view(1, 3, 1, 1)
         std_t = torch.tensor(CLIP_STD, dtype=torch.float32, device=device).view(1, 3, 1, 1)
 
         for start in tqdm(range(0, len(missing_ids), batch_size), desc=desc):
             batch_ids = missing_ids[start : start + batch_size]
-            arrs = [_read_npz_frames(faces_dir / f"{cid}.npz") for cid in batch_ids]
+            arrs = []
+            for cid in batch_ids:
+                p = faces_dir / f"{cid}.npz"
+                if not p.is_file() and fallback_dir is not None:
+                    p = fallback_dir / f"{cid}.npz"
+                    fallback_cnt += 1
+                arrs.append(_read_npz_frames(p))
             vids = torch.from_numpy(np.stack(arrs, axis=0)).permute(0, 1, 4, 2, 3)  # (B, T_f, 3, H, W)
             B, T_f, C, H, W = vids.shape
             x = vids.reshape(B * T_f, C, H, W).to(device, dtype=torch.float32).div_(255.0)
@@ -247,6 +255,9 @@ def _extract_clip_window_embeddings(
             win = F.normalize(win, dim=-1).half().cpu()
             for idx_b, cid in enumerate(batch_ids):
                 cached[cid] = win[idx_b]
+
+        if fallback_cnt > 0:
+            print(f"[CLIP][Warn] {fallback_cnt} clip thiếu file trong {faces_dir}, đã fallback sang {fallback_dir}.")
 
         if cache_path is not None:
             cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -518,7 +529,10 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--batch-size", type=int, default=32)
     ap.add_argument("--max-clips", type=int, default=0)
     ap.add_argument("--clip-cache", type=Path, default=None, help="Shared clip_face_cache.pt across CV5 folds (fp16)")
+    ap.add_argument("--ctx-clip-cache", type=Path, default=None, help="Shared clip_body_cache.pt across CV5 folds (fp16) when --ctx-faces-root is set")
     ap.add_argument("--geom-cache", type=Path, default=None, help="Shared geom_raw_cache.pt across folds")
+    ap.add_argument("--clip-delta-roi", action="store_true", default=True, help="Subtract per-clip median 3-ROI coords before FINCH 1B-Static to remove subject bone-structure identity leakage")
+    ap.add_argument("--no-clip-delta-roi", action="store_false", dest="clip_delta_roi")
     ap.add_argument("--face-landmarker-task", type=Path, default=None)
     args = ap.parse_args(argv)
 
@@ -587,26 +601,40 @@ def main(argv: list[str] | None = None) -> None:
         )
         if args.ctx_faces_root is not None:
             vis_ctx = _extract_clip_window_embeddings(
-                clip_model, clip_ids, args.ctx_faces_root / "faces_npz", args.num_windows, device, args.batch_size, desc="CLIP Upper-Body Embeddings"
+                clip_model,
+                clip_ids,
+                args.ctx_faces_root / "faces_npz",
+                args.num_windows,
+                device,
+                args.batch_size,
+                desc="CLIP Upper-Body Embeddings",
+                cache_path=args.ctx_clip_cache,
+                fallback_dir=args.faces_root / "faces_npz",
             )
         else:
             vis_ctx = vis_face
         stage_bar.update(1)
 
-        # Score pairs: cos(c+) - cos(c-) on face view
+        # Score pairs: cos(c+) - cos(c-) routed by scope (`upper_body` -> vis_ctx, else vis_face)
         stage_bar.set_postfix_str("5/9 Chấm điểm & lọc Activation/Submodular")
         pos_emb = _encode_clip_texts(clip_model, tokenize_fn, [p["positive"] for p in pairs], device)
         neg_emb = _encode_clip_texts(clip_model, tokenize_fn, [p["negative"] for p in pairs], device)
-        s_pos = torch.einsum("ntd,cd->ntc", vis_face, pos_emb)
-        s_neg = torch.einsum("ntd,cd->ntc", vis_face, neg_emb)
-        s_pairs = (s_pos - s_neg).numpy()
+        s_pair_list = []
+        pair_scopes: list[str] = []
+        for j, p_item in enumerate(pairs):
+            is_body = args.ctx_faces_root is not None and p_item.get("scope", "face") == "upper_body"
+            v = vis_ctx if is_body else vis_face
+            diff = torch.einsum("ntd,d->nt", v, pos_emb[j] - neg_emb[j]).numpy()
+            s_pair_list.append(diff)
+            pair_scopes.append("upper_body" if is_body else "face")
+        s_pairs = np.stack(s_pair_list, axis=-1) if s_pair_list else np.zeros((len(df), args.num_windows, 0), dtype=np.float32)
         pair_names = [f"{p['positive']} <-> {p['negative']}" for p in pairs]
 
         # Score surviving singles (routing upper_body items to vis_ctx, others to vis_face)
         kept_emb = _encode_clip_texts(clip_model, tokenize_fn, [s["phrase"] for s in kept_singles], device)
         s_single_list = []
         for j, item in enumerate(tqdm(kept_singles, desc="Chấm điểm khái niệm Text đơn", leave=False)):
-            v = vis_ctx if item.get("scope") == "upper_body" else vis_face
+            v = vis_ctx if (args.ctx_faces_root is not None and item.get("scope") == "upper_body") else vis_face
             s_single_list.append(torch.einsum("ntd,d->nt", v, kept_emb[j]).numpy())
         s_singles = np.stack(s_single_list, axis=-1) if s_single_list else np.zeros((len(df), args.num_windows, 0), dtype=np.float32)
 
@@ -626,9 +654,16 @@ def main(argv: list[str] | None = None) -> None:
         final_singles = [kept_singles[j] for j in keep_s_mask]
         s_singles_final = s_singles[:, :, keep_s_mask] if keep_s_mask else s_singles[:, :, :0]
         single_names = [item["phrase"] for item in final_singles]
+        single_scopes = [
+            "upper_body" if (args.ctx_faces_root is not None and item.get("scope") == "upper_body") else "face"
+            for item in final_singles
+        ]
 
         s_text_all = np.concatenate([s_pairs, s_singles_final], axis=-1).astype(np.float32)
         text_names = pair_names + single_names
+        text_scopes = pair_scopes + single_scopes
+        n_text_body = sum(1 for sc in text_scopes if sc == "upper_body")
+        n_text_face = len(text_scopes) - n_text_body
 
         d_scores = _submodular_scores(s_text_all[tr_mask], labels[tr_mask])
         text_mean = s_text_all[tr_mask].mean(axis=(0, 1)).astype(np.float32)
@@ -637,17 +672,20 @@ def main(argv: list[str] | None = None) -> None:
         audit = {
             "protocol": split_tag,
             "ctx_enabled": args.ctx_faces_root is not None,
+            "clip_delta_roi": bool(args.clip_delta_roi),
             "counts": {
                 "pairs": len(pair_names),
                 "raw_singles": len(raw_singles),
                 "dropped_dup": len(dropped_dup),
                 "dropped_low_act": len(dropped_low_act),
                 "final_text_concepts": len(text_names),
+                "face_text_concepts": n_text_face,
+                "body_text_concepts": n_text_body,
             },
             "dropped_dup": dropped_dup,
             "dropped_low_act": dropped_low_act,
             "submodular_discriminability_top10": [
-                {"concept": text_names[i], "D": round(float(d_scores[i]), 4)}
+                {"concept": text_names[i], "scope": text_scopes[i], "D": round(float(d_scores[i]), 4)}
                 for i in np.argsort(-d_scores)[:10]
             ],
         }
@@ -672,13 +710,24 @@ def main(argv: list[str] | None = None) -> None:
 
         # 1B-Static FINCH (fit strictly on Train valid windows)
         stage_bar.set_postfix_str("7/9 FINCH 1B-Static + Soft-Assign L1")
-        stat_flat = raw_geom["stat"].reshape(-1, raw_geom["stat"].shape[-1])
+        stat_for_finch = raw_geom["stat"].copy()
+        if args.clip_delta_roi and stat_for_finch.shape[-1] > 10:
+            # Remove subject bone-structure identity from 184-dim 3-ROI coords by subtracting
+            # each clip's valid-window median, while keeping absolute Head Pose + EAR + MAR intact!
+            for ci in range(N):
+                v_w = raw_geom["valid"][ci]
+                if np.any(v_w):
+                    roi_med = np.median(stat_for_finch[ci, v_w, 10:], axis=0, keepdims=True)
+                    stat_for_finch[ci, v_w, 10:] -= roi_med
+
+        stat_raw_flat = raw_geom["stat"].reshape(-1, raw_geom["stat"].shape[-1])
+        stat_flat = stat_for_finch.reshape(-1, stat_for_finch.shape[-1])
         stat_tr_idx = np.flatnonzero(valid_flat & tr_win_mask)
         stat_mu = stat_flat[stat_tr_idx].mean(axis=0, keepdims=True)
         stat_sd = np.maximum(stat_flat[stat_tr_idx].std(axis=0, keepdims=True), 1e-4)
         stat_z = (stat_flat - stat_mu) / stat_sd
         # Weight scalar head/eye cues (first 10 dims) higher relative to 184 ROI coords so pose+EAR stay sharp
-        stat_z[:, :10] *= 3.0
+        stat_z[:, :10] *= 4.0 if args.clip_delta_roi else 3.0
 
         parts_s, ks_s = finch_cluster(stat_z[stat_tr_idx], metric="cosine", desc="FINCH 1B-Static (Train)")
         lbl_s, k_stat = select_partition(parts_s, ks_s, target_k=min(args.target_static_k, max(len(stat_tr_idx) // 3, 2)), min_k=2)
@@ -719,12 +768,13 @@ def main(argv: list[str] | None = None) -> None:
         stage_bar.set_postfix_str("9/9 Lưu offline_concepts.pt & audit")
         c_geo_all = np.concatenate([probs_s_flat.reshape(N, T_w, k_stat), probs_d_flat.reshape(N, T_w, k_dyn)], axis=-1).astype(np.float32)
         geo_names = [
-            _describe_geo_cluster(stat_flat[stat_tr_idx[med_s[k]]], is_dyn=False, idx=k) for k in range(k_stat)
+            _describe_geo_cluster(stat_raw_flat[stat_tr_idx[med_s[k]]], is_dyn=False, idx=k) for k in range(k_stat)
         ] + [
             _describe_geo_cluster(np.zeros(5), is_dyn=True, idx=k) for k in range(k_dyn)
         ]
 
         medoid_summary = {
+            "clip_delta_roi": bool(args.clip_delta_roi),
             "k_static": k_stat,
             "k_dynamic": k_dyn,
             "tau_dyn": round(tau_dyn, 4),
@@ -733,10 +783,10 @@ def main(argv: list[str] | None = None) -> None:
                     "name": geo_names[k],
                     "clip_id": clip_ids[int(stat_tr_idx[med_s[k]] // T_w)],
                     "window": int(stat_tr_idx[med_s[k]] % T_w),
-                    "yaw": round(float(stat_flat[stat_tr_idx[med_s[k]], 0]), 2),
-                    "pitch": round(float(stat_flat[stat_tr_idx[med_s[k]], 1]), 2),
-                    "ear": round(float(stat_flat[stat_tr_idx[med_s[k]], 3]), 3),
-                    "mar": round(float(stat_flat[stat_tr_idx[med_s[k]], 4]), 3),
+                    "yaw": round(float(stat_raw_flat[stat_tr_idx[med_s[k]], 0]), 2),
+                    "pitch": round(float(stat_raw_flat[stat_tr_idx[med_s[k]], 1]), 2),
+                    "ear": round(float(stat_raw_flat[stat_tr_idx[med_s[k]], 3]), 3),
+                    "mar": round(float(stat_raw_flat[stat_tr_idx[med_s[k]], 4]), 3),
                 }
                 for k in range(k_stat)
             ],
@@ -769,7 +819,10 @@ def main(argv: list[str] | None = None) -> None:
             "Pose_valid": torch.from_numpy(raw_geom["valid"].astype(np.float32)),
             "R_miss": torch.from_numpy(raw_geom["miss"].astype(np.float32)),
             "concept_names_text": text_names,
+            "concept_scopes_text": text_scopes,
             "concept_names_geo": geo_names,
+            "clip_delta_roi": bool(args.clip_delta_roi),
+            "ctx_enabled": args.ctx_faces_root is not None,
             "text_mean": torch.from_numpy(text_mean),
             "text_std": torch.from_numpy(text_std),
             "geo_mean": torch.from_numpy(geo_mean),
@@ -783,8 +836,8 @@ def main(argv: list[str] | None = None) -> None:
         torch.save(bundle, out_pt)
         stage_bar.update(1)
         print(
-            f"[Saved] {out_pt} | C_text={len(text_names)} (pairs={len(pair_names)}, singles={len(single_names)}) | "
-            f"C_geo={len(geo_names)} (stat={k_stat}, dyn={k_dyn})"
+            f"[Saved] {out_pt} | C_text={len(text_names)} (pairs={len(pair_names)}, singles={len(single_names)}; face={n_text_face}, body={n_text_body}) | "
+            f"C_geo={len(geo_names)} (stat={k_stat}, dyn={k_dyn}, delta_roi={args.clip_delta_roi})"
         )
     finally:
         stage_bar.close()

@@ -2,18 +2,24 @@
 
 Combines:
 - Tier 0 (Visual Backbone): `EngageCLIPVisualBranch` (`CLIP ViT-B/32 + CTA/IIA + VPLM + MIT`)
-  pooled into `T = 5` temporal windows (`X_vis ∈ R^{B × T × 512}`).
+  pooled into `T = 5` temporal windows (`X_face ∈ R^{B × T × 512}`), plus optional V5
+  Shared-ViT Upper-Body Stream (`X_body ∈ R^{B × T × 512}`) for object/hand/posture cues.
 - Tier 1 (Disentangled Concept Projection — DANCE / TraCE):
-  * Branch 1A (`W_text`): learns text concepts (Object/Context + Action/State pairs/singles)
-    via LF-CBM/TraCE cosine-cubed loss against offline CLIP soft targets.
-  * Branch 1B (`W_geo`): learns geometric/motion concepts (3-ROI + Head/Eye FINCH clusters)
-    via TraCE soft-label BCE against L1-normalized FINCH cluster frequencies.
+  * Branch 1A (`W_text` or split `W_face_text` + `W_body_text`): learns text concepts
+    (Object/Context + Action/State pairs/singles) via LF-CBM/TraCE cosine-cubed loss.
+  * Branch 1B (`W_geo`): learns identity-free geometric/motion FINCH concepts via
+    TraCE soft-label BCE + cosine-cubed loss, plus continuous `[Pose]` (yaw, pitch, roll,
+    EAR, MAR) and optional `[Pose] face_absent_ratio` (`R_miss`, pure RGB at test time).
   * Row-orthogonality penalty `L_ortho` between `W_text` and `W_geo` (TraCE Table 14).
-- Tier 2 (Temporal Explainable Aggregation — MoTIF Eq. 2–6):
+- Tier 2 (Temporal Explainable Aggregation — MoTIF Eq. 2–6 + V5 Sparse Exact Pairwise):
+  * Learnable per-branch gates (`face_txt`, optional `body_txt`, `geo`, optional `pose`).
   * Per-channel `DiagonalTemporalAttention` (strictly no cross-concept mixing).
-  * Per-concept affine scale/shift + `Softplus` (>= 0).
-  * Sparse linear classifier (`L1` regularized) + temperature `LSE` pooling (`log-sum-exp`).
-  * 2D ante-hoc explanation: which concept (`a_{t,c}`) and which 2s window (`π_t`).
+  * Per-concept affine scale/shift + `Softplus` (>= 0) + optional `concept_dropout`.
+  * Sparse linear classifier (`L1` regularized) + optional V5 Sparse Low-Rank Symmetric
+    Pairwise Factorization Machine (`R = 8`, L1 regularized, zero black-box residual!)
+    + temperature `LSE` pooling (`log-sum-exp`).
+  * Exact 2D ante-hoc explanation: per-concept (`a_c^{(k)}`), per-pair (`a_{i,j}^{(k)}`),
+    and per-window (`π_t^{(k)}`) attributions summing exactly to weighted logits.
 """
 
 from __future__ import annotations
@@ -49,7 +55,6 @@ def cosine_cubed_loss(pred: torch.Tensor, target: torch.Tensor, eps: float = 1e-
 
     p3 = p.pow(3)
     t3 = t.pow(3)
-    # Cosine similarity per active concept vector across batch/windows
     p_norm = p3 / (p3.norm(dim=0, keepdim=True) + eps)
     t_norm = t3 / (t3.norm(dim=0, keepdim=True) + eps)
     cos_per_concept = (p_norm * t_norm).sum(dim=0)
@@ -57,7 +62,7 @@ def cosine_cubed_loss(pred: torch.Tensor, target: torch.Tensor, eps: float = 1e-
 
 
 def soft_bce_loss(logits: torch.Tensor, soft_target: torch.Tensor) -> torch.Tensor:
-    """Soft-label binary cross-entropy loss (TraCE Eq. 8) for L1-normalized FINCH concepts."""
+    """Soft-label binary cross-entropy loss (TraCE Eq. 8) for L1-normalized FINCH / R_miss targets."""
     return F.binary_cross_entropy_with_logits(logits.float(), soft_target.float().clamp(0.0, 1.0))
 
 
@@ -70,37 +75,78 @@ def row_orthogonality_loss(w_a: torch.Tensor, w_b: torch.Tensor, eps: float = 1e
 
 
 class DisentangledConceptBottleneck(nn.Module):
-    """Dual linear concept projections (`W_text`, `W_geo`) + train-only pose aux & scale buffers."""
+    """Dual linear concept projections (`W_text` or `W_face_text`+`W_body_text`, `W_geo`) + Pose/Miss aux."""
 
-    def __init__(self, embed_dim: int, num_text: int, num_geo: int, vis_scale: float = 10.0, num_pose_aux: int = 5) -> None:
+    def __init__(
+        self,
+        embed_dim: int,
+        num_text: int,
+        num_geo: int,
+        vis_scale: float = 10.0,
+        num_pose_aux: int = 5,
+        text_body_mask: list[bool] | tuple[bool, ...] | None = None,
+        use_miss_aux: bool = False,
+        vis_dropout: float = 0.0,
+    ) -> None:
         super().__init__()
         self.embed_dim = int(embed_dim)
         self.num_text = int(num_text)
         self.num_geo = int(num_geo)
         self.vis_scale = float(vis_scale)
         self.num_pose_aux = int(num_pose_aux)
+        self.use_miss_aux = bool(use_miss_aux)
+        self.vis_drop = nn.Dropout(float(vis_dropout)) if float(vis_dropout) > 0.0 else None
 
-        self.proj_text = nn.Linear(self.embed_dim, self.num_text) if self.num_text > 0 else None
+        body_flags = [bool(b) for b in text_body_mask] if text_body_mask is not None else []
+        self.dual_text = self.num_text > 0 and len(body_flags) == self.num_text and any(body_flags)
+
+        if self.dual_text:
+            face_idx = [i for i, b in enumerate(body_flags) if not b]
+            body_idx = [i for i, b in enumerate(body_flags) if b]
+            order = face_idx + body_idx
+            inv_perm = [0] * self.num_text
+            for cat_pos, orig_pos in enumerate(order):
+                inv_perm[orig_pos] = cat_pos
+            self.register_buffer("text_inv_perm", torch.tensor(inv_perm, dtype=torch.long))
+            self.register_buffer("text_face_idx", torch.tensor(face_idx, dtype=torch.long))
+            self.register_buffer("text_body_idx", torch.tensor(body_idx, dtype=torch.long))
+            self.proj_text = None
+            self.proj_text_face = nn.Linear(self.embed_dim, len(face_idx)) if face_idx else None
+            self.proj_text_body = nn.Linear(self.embed_dim, len(body_idx)) if body_idx else None
+        else:
+            self.proj_text = nn.Linear(self.embed_dim, self.num_text) if self.num_text > 0 else None
+            self.proj_text_face = None
+            self.proj_text_body = None
+
         self.proj_geo = nn.Linear(self.embed_dim, self.num_geo) if self.num_geo > 0 else None
         self.proj_pose_aux = nn.Linear(self.embed_dim, self.num_pose_aux) if self.num_pose_aux > 0 else None
+        if self.use_miss_aux:
+            miss_in_dim = self.embed_dim * (2 if self.dual_text else 1)
+            self.proj_miss_aux: nn.Linear | None = nn.Linear(miss_in_dim, 1)
+        else:
+            self.proj_miss_aux = None
 
-        # Running/fitted Train scale statistics for aligning Z_text and Z_geo into MoTIF
+        # Fitted Train scale statistics for aligning concept branches entering MoTIF
         self.register_buffer("text_mean", torch.zeros(max(self.num_text, 1)))
         self.register_buffer("text_std", torch.ones(max(self.num_text, 1)))
         self.register_buffer("geo_mean", torch.zeros(max(self.num_geo, 1)))
         self.register_buffer("geo_std", torch.ones(max(self.num_geo, 1)))
         self.register_buffer("pose_mean", torch.zeros(max(self.num_pose_aux, 1)))
         self.register_buffer("pose_std", torch.ones(max(self.num_pose_aux, 1)))
+        if self.use_miss_aux:
+            self.register_buffer("miss_mean", torch.zeros(1))
+            self.register_buffer("miss_std", torch.ones(1))
 
-        if self.proj_text is not None:
-            nn.init.trunc_normal_(self.proj_text.weight, std=0.02)
-            nn.init.zeros_(self.proj_text.bias)
+        for lin in (self.proj_text, self.proj_text_face, self.proj_text_body, self.proj_pose_aux):
+            if lin is not None:
+                nn.init.trunc_normal_(lin.weight, std=0.02)
+                nn.init.zeros_(lin.bias)
         if self.proj_geo is not None:
             nn.init.trunc_normal_(self.proj_geo.weight, std=0.02)
             nn.init.constant_(self.proj_geo.bias, -3.0)
-        if self.proj_pose_aux is not None:
-            nn.init.trunc_normal_(self.proj_pose_aux.weight, std=0.02)
-            nn.init.zeros_(self.proj_pose_aux.bias)
+        if self.proj_miss_aux is not None:
+            nn.init.trunc_normal_(self.proj_miss_aux.weight, std=0.02)
+            nn.init.constant_(self.proj_miss_aux.bias, -2.0)
 
     @torch.no_grad()
     def set_text_stats(self, mean: torch.Tensor, std: torch.Tensor) -> None:
@@ -120,22 +166,65 @@ class DisentangledConceptBottleneck(nn.Module):
             self.pose_mean.copy_(mean.to(self.pose_mean.device, dtype=self.pose_mean.dtype))
             self.pose_std.copy_(std.clamp_min(1e-4).to(self.pose_std.device, dtype=self.pose_std.dtype))
 
-    def forward(self, x_vis: torch.Tensor) -> dict[str, torch.Tensor | None]:
-        # x_vis: (B, T, D) -> L2-normalize to CLIP unit-sphere before concept projections
-        x_norm = F.normalize(x_vis.float(), dim=-1).to(x_vis.dtype) * self.vis_scale
-        text_raw = self.proj_text(x_norm) if self.proj_text is not None else None
-        geo_logits = self.proj_geo(x_norm) if self.proj_geo is not None else None
+    @torch.no_grad()
+    def set_miss_stats(self, mean: torch.Tensor, std: torch.Tensor) -> None:
+        if self.use_miss_aux:
+            self.miss_mean.copy_(mean.to(self.miss_mean.device, dtype=self.miss_mean.dtype))
+            self.miss_std.copy_(std.clamp_min(1e-4).to(self.miss_std.device, dtype=self.miss_std.dtype))
+
+    def _norm_and_drop(self, x: torch.Tensor) -> torch.Tensor:
+        out = F.normalize(x.float(), dim=-1).to(x.dtype) * self.vis_scale
+        if self.vis_drop is not None:
+            out = self.vis_drop(out)
+        return out
+
+    def forward(self, x_vis: torch.Tensor, x_body: torch.Tensor | None = None) -> dict[str, torch.Tensor | None]:
+        x_f = self._norm_and_drop(x_vis)
+        x_b = self._norm_and_drop(x_body) if x_body is not None else None
+
+        if self.dual_text:
+            body_src = x_b if x_b is not None else x_f
+            parts: list[torch.Tensor] = []
+            if self.proj_text_face is not None:
+                parts.append(self.proj_text_face(x_f))
+            if self.proj_text_body is not None:
+                parts.append(self.proj_text_body(body_src))
+            text_raw: torch.Tensor | None = torch.cat(parts, dim=-1).index_select(-1, self.text_inv_perm)
+        else:
+            text_raw = self.proj_text(x_f) if self.proj_text is not None else None
+
+        geo_logits = self.proj_geo(x_f) if self.proj_geo is not None else None
         geo_probs = torch.sigmoid(geo_logits) if geo_logits is not None else None
-        pose_aux = self.proj_pose_aux(x_norm) if self.proj_pose_aux is not None else None
+        pose_aux = self.proj_pose_aux(x_f) if self.proj_pose_aux is not None else None
+
+        if self.proj_miss_aux is not None:
+            miss_in = torch.cat([x_f, x_b if x_b is not None else x_f], dim=-1) if self.dual_text else x_f
+            miss_logits: torch.Tensor | None = self.proj_miss_aux(miss_in)
+            miss_probs: torch.Tensor | None = torch.sigmoid(miss_logits)
+        else:
+            miss_logits = None
+            miss_probs = None
+
         return {
             "text_raw": text_raw,
             "geo_logits": geo_logits,
             "geo_probs": geo_probs,
             "pose_aux": pose_aux,
+            "miss_logits": miss_logits,
+            "miss_probs": miss_probs,
         }
 
     def ortho_loss(self) -> torch.Tensor:
-        if self.proj_text is None or self.proj_geo is None:
+        if self.proj_geo is None:
+            return torch.tensor(0.0, device=self.text_mean.device)
+        if self.dual_text:
+            loss = torch.tensor(0.0, device=self.proj_geo.weight.device)
+            if self.proj_text_face is not None:
+                loss = loss + row_orthogonality_loss(self.proj_text_face.weight, self.proj_geo.weight)
+            if self.proj_text_body is not None:
+                loss = loss + 0.5 * row_orthogonality_loss(self.proj_text_body.weight, self.proj_geo.weight)
+            return loss
+        if self.proj_text is None:
             return torch.tensor(0.0, device=self.text_mean.device)
         return row_orthogonality_loss(self.proj_text.weight, self.proj_geo.weight)
 
@@ -162,7 +251,6 @@ class DiagonalTemporalAttention(nn.Module):
         return pe.unsqueeze(0).to(dtype=dtype)
 
     def forward(self, x: torch.Tensor, mask: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
-        # x: (B, T, C)
         B, T, C = x.shape
         x_pos = x + self.sinusoidal_pe(T, C, x.device, x.dtype)
         q = x_pos * self.theta_q
@@ -178,7 +266,7 @@ class DiagonalTemporalAttention(nn.Module):
 
 
 class MoTIFTemporalHead(nn.Module):
-    """MoTIF Tier 2 Head: Diagonal Attention + Affine/Softplus + Sparse Linear + LSE Pooling."""
+    """MoTIF Tier 2 Head: Diagonal Attention + Affine/Softplus + Sparse Linear + Optional Exact Pairwise FM + LSE."""
 
     def __init__(
         self,
@@ -188,25 +276,55 @@ class MoTIFTemporalHead(nn.Module):
         learn_tau: bool = True,
         split_idx: int | None = None,
         num_pose: int = 0,
+        text_body_mask: list[bool] | tuple[bool, ...] | None = None,
+        concept_dropout: float = 0.0,
+        pairwise_rank: int = 0,
     ) -> None:
         super().__init__()
         self.num_concepts = int(num_concepts)
         self.num_classes = int(num_classes)
-        # Optional trailing block of continuous `[Pose]` concepts (yaw, pitch, roll, EAR, MAR)
         self.num_pose = int(num_pose) if 0 < int(num_pose) < self.num_concepts else 0
         self.pose_start = self.num_concepts - self.num_pose
         self.split_idx = int(split_idx) if (split_idx is not None and 0 < int(split_idx) < self.pose_start) else None
+        self.pairwise_rank = max(int(pairwise_rank), 0)
+        self._pair_scale = math.sqrt(float(max(self.num_concepts, 1)))
+        self.concept_drop = nn.Dropout(float(concept_dropout)) if float(concept_dropout) > 0.0 else None
+
         if self.split_idx is not None:
-            self.log_gate_text = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
-            self.log_gate_geo = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
+            self.log_gate_text: nn.Parameter | None = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
+            self.log_gate_geo: nn.Parameter | None = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
         else:
             self.log_gate_text = None
             self.log_gate_geo = None
-        self.log_gate_pose = nn.Parameter(torch.tensor(0.0, dtype=torch.float32)) if self.num_pose > 0 else None
+
+        text_len = self.split_idx if self.split_idx is not None else self.pose_start
+        body_flags = [bool(b) for b in text_body_mask] if text_body_mask is not None else []
+        self.has_body_gate = len(body_flags) == text_len and any(body_flags) and not all(body_flags)
+        if self.has_body_gate:
+            self.register_buffer("text_body_mask_buf", torch.tensor(body_flags, dtype=torch.bool))
+            self.log_gate_body: nn.Parameter | None = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
+            if self.log_gate_text is None:
+                self.log_gate_text = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
+        else:
+            self.log_gate_body = None
+
+        self.log_gate_pose: nn.Parameter | None = (
+            nn.Parameter(torch.tensor(0.0, dtype=torch.float32)) if self.num_pose > 0 else None
+        )
         self.attn = DiagonalTemporalAttention(self.num_concepts)
         self.gamma = nn.Parameter(torch.ones(1, 1, self.num_concepts))
         self.delta = nn.Parameter(torch.zeros(1, 1, self.num_concepts))
         self.cls_head = nn.Linear(self.num_concepts, self.num_classes)
+
+        if self.pairwise_rank > 0:
+            self.pair_V: nn.Parameter | None = nn.Parameter(torch.empty(self.num_concepts, self.pairwise_rank))
+            self.pair_U: nn.Parameter | None = nn.Parameter(torch.empty(self.num_classes, self.pairwise_rank))
+            nn.init.trunc_normal_(self.pair_V, std=0.15)
+            nn.init.trunc_normal_(self.pair_U, std=0.02)
+        else:
+            self.pair_V = None
+            self.pair_U = None
+
         if learn_tau:
             self.log_tau = nn.Parameter(torch.tensor(math.log(max(init_tau, 1e-3)), dtype=torch.float32))
         else:
@@ -217,17 +335,30 @@ class MoTIFTemporalHead(nn.Module):
         return self.log_tau.exp().clamp(0.1, 10.0)
 
     def branch_gates(self) -> tuple[float, float]:
-        if self.split_idx is None or self.log_gate_text is None or self.log_gate_geo is None:
-            return (1.0, 1.0)
-        return (
-            float(self.log_gate_text.exp().clamp(0.2, 3.0).item()),
-            float(self.log_gate_geo.exp().clamp(0.2, 3.0).item()),
-        )
+        g_t = float(self.log_gate_text.exp().clamp(0.2, 3.0).item()) if self.log_gate_text is not None else 1.0
+        g_g = float(self.log_gate_geo.exp().clamp(0.2, 3.0).item()) if self.log_gate_geo is not None else 1.0
+        return (g_t, g_g)
+
+    def body_gate(self) -> float | None:
+        if self.log_gate_body is None:
+            return None
+        return float(self.log_gate_body.exp().clamp(0.2, 3.0).item())
 
     def pose_gate(self) -> float | None:
         if self.log_gate_pose is None:
             return None
         return float(self.log_gate_pose.exp().clamp(0.2, 3.0).item())
+
+    def all_gates(self) -> dict[str, float]:
+        g_t, g_g = self.branch_gates()
+        out = {"g_text": round(g_t, 4), "g_geo": round(g_g, 4)}
+        g_b = self.body_gate()
+        if g_b is not None:
+            out["g_body"] = round(g_b, 4)
+        g_p = self.pose_gate()
+        if g_p is not None:
+            out["g_pose"] = round(g_p, 4)
+        return out
 
     def forward(self, x: torch.Tensor, mask: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
         # x: (B, T, C)
@@ -235,23 +366,53 @@ class MoTIFTemporalHead(nn.Module):
         if mask is None:
             mask = torch.ones((B, T), device=x.device, dtype=x.dtype)
 
-        if self.split_idx is not None and self.log_gate_text is not None and self.log_gate_geo is not None:
+        # Apply learnable per-branch scalar gates cleanly without in-place mutation
+        text_end = self.split_idx if self.split_idx is not None else self.pose_start
+        parts: list[torch.Tensor] = []
+        if self.has_body_gate and self.log_gate_body is not None and self.log_gate_text is not None:
+            g_f = self.log_gate_text.exp().clamp(0.2, 3.0).to(dtype=x.dtype)
+            g_b = self.log_gate_body.exp().clamp(0.2, 3.0).to(dtype=x.dtype)
+            scale_t = torch.where(self.text_body_mask_buf, g_b, g_f).view(1, 1, -1)
+            parts.append(x[..., :text_end] * scale_t)
+        elif self.split_idx is not None and self.log_gate_text is not None:
             g_t = self.log_gate_text.exp().clamp(0.2, 3.0).to(dtype=x.dtype)
+            parts.append(x[..., :text_end] * g_t)
+        else:
+            parts.append(x[..., :text_end])
+
+        if self.split_idx is not None and self.log_gate_geo is not None:
             g_g = self.log_gate_geo.exp().clamp(0.2, 3.0).to(dtype=x.dtype)
-            x = torch.cat([x[..., : self.split_idx] * g_t, x[..., self.split_idx : self.pose_start] * g_g, x[..., self.pose_start :]], dim=-1)
-        if self.log_gate_pose is not None:
-            g_p = self.log_gate_pose.exp().clamp(0.2, 3.0).to(dtype=x.dtype)
-            x = torch.cat([x[..., : self.pose_start], x[..., self.pose_start :] * g_p], dim=-1)
+            parts.append(x[..., self.split_idx : self.pose_start] * g_g)
+        elif text_end < self.pose_start:
+            parts.append(x[..., text_end : self.pose_start])
 
-        h, attn = self.attn(x, mask=mask)
+        if self.num_pose > 0:
+            if self.log_gate_pose is not None:
+                g_p = self.log_gate_pose.exp().clamp(0.2, 3.0).to(dtype=x.dtype)
+                parts.append(x[..., self.pose_start :] * g_p)
+            else:
+                parts.append(x[..., self.pose_start :])
+
+        x_gated = torch.cat(parts, dim=-1) if len(parts) > 1 else parts[0]
+
+        h, attn = self.attn(x_gated, mask=mask)
         z = F.softplus(self.gamma * h + self.delta) * mask.unsqueeze(-1)  # (B, T, C) >= 0
+        z_cls = self.concept_drop(z) if self.concept_drop is not None else z
 
-        logits_t = self.cls_head(z)  # (B, T, K)
+        logits_t = self.cls_head(z_cls)  # (B, T, K)
+        if self.pairwise_rank > 0 and self.pair_V is not None and self.pair_U is not None:
+            z_f = z_cls.float()
+            v_f = self.pair_V.float()
+            u_f = self.pair_U.float()
+            zv = torch.matmul(z_f, v_f)
+            z2v2 = torch.matmul(z_f.pow(2), v_f.pow(2))
+            phi = 0.5 * (zv.pow(2) - z2v2) / self._pair_scale  # exact sum_{i<j} V_{ir} V_{jr} z_i z_j / sqrt(C)
+            logits_pair_t = torch.matmul(phi, u_f.t())
+            logits_t = logits_t + logits_pair_t.to(dtype=logits_t.dtype)
+
         tau = self.tau
         masked_logits_t = logits_t.masked_fill(mask.unsqueeze(-1) == 0, -1e4)
         logits = tau * torch.logsumexp(masked_logits_t / tau, dim=1)  # (B, K)
-
-        # Temporal importance weights for explanation (Eq. 6)
         pi_t = F.softmax(masked_logits_t / tau, dim=1)  # (B, T, K)
         return {
             "logits": logits,
@@ -265,6 +426,11 @@ class MoTIFTemporalHead(nn.Module):
     def l1_weight_penalty(self) -> torch.Tensor:
         return self.cls_head.weight.abs().sum()
 
+    def l1_pair_penalty(self) -> torch.Tensor:
+        if self.pairwise_rank <= 0 or self.pair_V is None or self.pair_U is None:
+            return torch.tensor(0.0, device=self.cls_head.weight.device)
+        return self.pair_V.abs().sum() + self.pair_U.abs().sum()
+
     def sparse_act_penalty(self, z: torch.Tensor) -> torch.Tensor:
         return z.abs().mean()
 
@@ -275,18 +441,24 @@ class MoTIFTemporalHead(nn.Module):
         pi_t: torch.Tensor,
         target_classes: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
-        """Compute exact local `a_{t,c}^{(k)}` and global `a_c^{(k)}` attributions (MoTIF Eq. 6)."""
-        # z: (B, T, C), pi_t: (B, T, K), cls_head.weight: (K, C)
+        """Compute exact local `a_{t,c}^{(k)}`, global `a_c^{(k)}`, and (if enabled) exact pairwise `a_{i,j}^{(k)}`."""
         w = self.cls_head.weight[target_classes]  # (B, C)
         local_attr = z * w.unsqueeze(1)           # (B, T, C)
         idx = target_classes.view(-1, 1, 1).expand(-1, pi_t.shape[1], 1)
         pi_sel = pi_t.gather(dim=2, index=idx)    # (B, T, 1)
         global_attr = (local_attr * pi_sel).sum(dim=1)  # (B, C)
-        return {
+        res: dict[str, torch.Tensor] = {
             "local_attr": local_attr,
             "global_attr": global_attr,
             "pi_t_sel": pi_sel.squeeze(-1),
         }
+        if self.pairwise_rank > 0 and self.pair_V is not None and self.pair_U is not None:
+            u_sel = self.pair_U[target_classes].float()  # (B, R)
+            v_f = self.pair_V.float()                    # (C, R)
+            m_mat = torch.einsum("br,ir,jr->bij", u_sel, v_f, v_f) / self._pair_scale  # (B, C, C)
+            q_mat = torch.einsum("bt,bti,btj->bij", pi_sel.squeeze(-1).float(), z.float(), z.float())  # (B, C, C)
+            res["pair_attr"] = torch.triu(m_mat * q_mat, diagonal=1)  # (B, C, C) strictly i < j
+        return res
 
 
 @dataclass
@@ -300,19 +472,32 @@ class EngageCLIPConceptConfig:
     learn_tau: bool = True
     motif_pose: bool = False      # append 5 continuous `[Pose]` concepts (RGB-predicted yaw/pitch/roll/EAR/MAR) to MoTIF
     num_pose: int = 5
+    use_miss_cue: bool = False    # append 6th continuous `[Pose] face_absent_ratio` (RGB-predicted R_miss) to MoTIF
+    text_body_mask: tuple[bool, ...] | None = None
+    vis_dropout: float = 0.0
+    concept_dropout: float = 0.0
+    pairwise_rank: int = 0
 
 
 class EngageCLIPConceptModel(nn.Module):
-    """Full pipeline: EngageCLIP Visual Branch -> Disentangled Concept Bottleneck -> MoTIF Head."""
+    """Full pipeline: EngageCLIP Visual Branch (+ optional Body Stream) -> Disentangled Bottleneck -> MoTIF Head."""
 
     def __init__(self, cfg: EngageCLIPConceptConfig, clip_model: Any | None = None) -> None:
         super().__init__()
         self.cfg = cfg
+        self.use_body = bool(cfg.visual.use_body)
         self.visual_branch = EngageCLIPVisualBranch(cfg.visual, clip_model=clip_model)
+
+        active_body_mask = cfg.text_body_mask if self.use_body else None
+        self.use_miss_cue = bool(cfg.use_miss_cue)
         self.bottleneck = DisentangledConceptBottleneck(
             embed_dim=self.visual_branch.embed_dim,
             num_text=cfg.num_text,
             num_geo=cfg.num_geo,
+            num_pose_aux=cfg.num_pose,
+            text_body_mask=active_body_mask,
+            use_miss_aux=self.use_miss_cue,
+            vis_dropout=cfg.vis_dropout,
         )
 
         if cfg.mode == "text_only":
@@ -326,7 +511,8 @@ class EngageCLIPConceptModel(nn.Module):
             split_idx = cfg.num_text if (cfg.num_text > 0 and cfg.num_geo > 0) else None
 
         self.use_motif_pose = bool(cfg.motif_pose) and cfg.num_pose > 0
-        n_pose = int(cfg.num_pose) if self.use_motif_pose else 0
+        n_pose = (int(cfg.num_pose) if self.use_motif_pose else 0) + (1 if self.use_miss_cue else 0)
+        motif_body_mask = active_body_mask if (cfg.mode in ("rgb", "hybrid", "text_only")) else None
         self.motif_head = MoTIFTemporalHead(
             num_concepts=c_total + n_pose,
             num_classes=cfg.num_classes,
@@ -334,6 +520,9 @@ class EngageCLIPConceptModel(nn.Module):
             learn_tau=cfg.learn_tau,
             split_idx=split_idx,
             num_pose=n_pose,
+            text_body_mask=motif_body_mask,
+            concept_dropout=cfg.concept_dropout,
+            pairwise_rank=cfg.pairwise_rank,
         )
 
     def _assemble_concept_sequence(
@@ -362,22 +551,37 @@ class EngageCLIPConceptModel(nn.Module):
             assert p_raw is not None
             parts.append((p_raw - self.bottleneck.pose_mean) / self.bottleneck.pose_std)
 
+        if self.use_miss_cue:
+            m_prob = bn_out["miss_probs"]
+            assert m_prob is not None
+            parts.append((m_prob - self.bottleneck.miss_mean) / self.bottleneck.miss_std)
+
         return torch.cat(parts, dim=-1)
 
     def forward(
         self,
         frames: torch.Tensor,
+        frames_body: torch.Tensor | None = None,
         geo_direct: torch.Tensor | None = None,
         run_stage2: bool = True,
     ) -> dict[str, Any]:
         x_vis = self.visual_branch.encode_video_windows(frames, num_windows=self.cfg.visual.num_windows)
-        bn_out = self.bottleneck(x_vis)
+        if self.use_body and frames_body is not None:
+            x_body: torch.Tensor | None = self.visual_branch.encode_body_windows(
+                frames_body, num_windows=self.cfg.visual.num_windows
+            )
+        else:
+            x_body = None
+        bn_out = self.bottleneck(x_vis, x_body=x_body)
         out: dict[str, Any] = {
             "x_vis": x_vis,
+            "x_body": x_body,
             "text_raw": bn_out["text_raw"],
             "geo_logits": bn_out["geo_logits"],
             "geo_probs": bn_out["geo_probs"],
             "pose_aux": bn_out["pose_aux"],
+            "miss_logits": bn_out["miss_logits"],
+            "miss_probs": bn_out["miss_probs"],
         }
         if run_stage2:
             c_seq = self._assemble_concept_sequence(bn_out, geo_direct=geo_direct)
@@ -442,13 +646,13 @@ class EngageCLIPConceptModel(nn.Module):
     def get_stage3_param_groups(
         self,
         lr_vision: float = 5e-6,
-        lr_temporal: float = 5e-5,
+        lr_temporal: float = 4e-5,
         lr_prompts: float = 1e-4,
         lr_proj: float = 5e-4,
-        lr_motif: float = 1e-3,
+        lr_motif: float = 1.5e-3,
         weight_decay: float = 1e-2,
     ) -> list[dict[str, Any]]:
-        """Joint CBM fine-tuning groups (Visual + Bottleneck + MoTIF) with smaller learning rates."""
+        """Joint CBM fine-tuning groups (Visual + Bottleneck + MoTIF) with gentle learning rates."""
         groups = self.get_stage1_param_groups(
             lr_vision=lr_vision, lr_temporal=lr_temporal, lr_prompts=lr_prompts, lr_proj=lr_proj, weight_decay=weight_decay
         )

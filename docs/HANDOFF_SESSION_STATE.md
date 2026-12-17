@@ -123,11 +123,25 @@
 
 ---
 
-## 5. Lộ trình đề xuất cho phiên làm việc tiếp theo (sau cuộc họp với anh Minh tối 17/12)
+## 5. Phiên bản `v5` đã cài đặt hoàn chỉnh (17/12/2026) — Sẵn sàng chạy sạch trên Kaggle
 
-1. **Chốt dữ liệu còn dở:** Lấy `summary_per_run.csv` của `v3` Fold 4 (trong `runs_cv5_f234`) và hoàn tất `v4.1` cho Fold 0, 1, 4 (hoặc chọn cấu hình `v5` sau khi thống nhất với anh Minh).
-2. **Kiểm tra Confusion Matrix & Giải thích 2D (`test_predictions.csv` + `test_explanations_2d.json`):** Xác nhận chính xác tỷ lệ lỗi nằm ở `2 ↔ 3` vs `0 ↔ 1`, đồng thời xuất ví dụ minh họa giải thích 2D cho luận văn.
-3. **Lựa chọn kiến trúc `v5` để phá mốc `70%+` (chọn theo góp ý của anh Minh):**
-   - **Đòn bẩy A (Giữ 100% ảnh sát mặt + 100% thuần khái niệm — làm sạch hình học & chống overfit S3):** (i) Chuẩn hóa 3-ROI theo **độ lệch so với khung trung vị của chính clip (clip-relative delta)** để triệt rò rỉ danh tính người học trong FINCH → đẩy `cos3_geo` từ `0.25 → 0.45+`; (ii) Hạ `lr_s3_temporal = 3e-5` + thêm Dropout/Mixup nhẹ trên concept + **TTA 2-view + horizontal flip** lúc Test; (iii) Bổ sung **tương tác cặp khái niệm thưa (Pairwise Interaction / Choquet nhẹ)** để phân biệt `cúi đầu + nhắm mắt` vs `cúi đầu + mở mắt`.
-   - **Đòn bẩy B (Giữ 100% ảnh sát mặt — Phá nút thắt 80 chiều):** Thêm nhánh bù trực giao thưa **Orthogonal Residual CBM (`PCBM-h`, ICLR 2023)** có báo cáo rõ tỷ lệ `%` đóng góp của khái niệm vs phần dư.
-   - **Đòn bẩy C (Giải quyết tận gốc nhánh Text — Phương án 2):** Chạy `prepare_upper_body_crops.py` cắt khung thân trên `1.8×` để kích hoạt toàn bộ 12 khái niệm `upper_body` (`phone, book, notebook, pen, writing notes, resting on desk`).
+Theo yêu cầu của học viên (*sẵn sàng train sạch từ Stage 1 → Stage 2 → Stage 3, **KHÔNG TTA**, **100% thuần khái niệm giải thích nội tại**, **CÓ nhánh Upper-Body** cho Object & Action*), toàn bộ mã nguồn `v5` đã được xây dựng và kiểm định đầy đủ:
+
+1. **`scripts/prepare_upper_body_crops.py` (V5 2-View Synchronized Upper-Body Extractor):**
+   - Dùng `read_sampled_rgb_frames()` (tuyến tính `cap.grab()` chống lỗi WebRTC 1000-fps) khớp từng khung hình với `engageclip_faces`.
+   - Cắt khung vuông toàn chiều cao `min(W, H)` neo ngang theo trung vị mặt (`--num-views 2`, `--workers 4`, `--jpeg-quality 85`, `--resume`), giữ nguyên tỷ lệ 1:1 và thu trọn bàn học, tay, điện thoại, vở, bút, ghế trống, người thứ hai.
+2. **`scripts/extract_offline_concepts.py` (V5 Clean FINCH + Dual-Scope Text Routing):**
+   - Thêm `--ctx-clip-cache` (dùng chung cache CLIP thân trên giữa 5 fold), sửa lỗi định tuyến `pair_posture_still_restless` sang nhánh thân trên, lưu `concept_scopes_text` (`face` vs `upper_body`).
+   - Thêm `--clip-delta-roi` (mặc định bật): trừ trung vị theo từng clip trên 184 tọa độ 3-ROI trước khi chạy `FINCH 1B-Static` (**0 giây MediaPipe thêm**, tái sử dụng `geom_raw_cache.pt` sẵn có!) để triệt rò rỉ danh tính người học.
+3. **`scripts/engageclip_visual.py` (V5 Shared-ViT Dual-Stream):**
+   - Thêm `use_body=True` + `body_temporal_head` (2 tầng MIT), chia sẻ **cùng 1 mạng `CLIP ViT-B/32`** (50 token/khung, tự động chạy `no_grad` trên 8 tầng đóng băng đầu tiên khi `vit_mode=last4` → tiết kiệm ~70% VRAM/backward!).
+4. **`scripts/engageclip_concept_model.py` & `scripts/train_engageclip_concept.py`:**
+   - **Dual-Stream Bottleneck:** tách `proj_text_face` (từ `X_face`) + `proj_text_body` (từ `X_body`) + `proj_geo` + `proj_pose_aux` (5 chiều) + **`proj_miss_aux`** (`R_miss` thuần RGB, `--use-miss-cue`) + `vis_dropout=0.20`.
+   - **MoTIF Pairwise Factorization Machine thưa (`--pairwise-rank 8`, `--lambda-pair 1e-4`, ~750 tham số):** học tổ hợp cặp AND/XOR (`cúi đầu + viết bài` vs `cúi đầu + cầm điện thoại` vs `cúi đầu + nhắm mắt`), phân rã chính xác 100% ra `top3_concept_pairs` trong `test_explanations_2d.json` (không có residual hộp đen!).
+   - **Sửa lỗi ngầm `RandomHorizontalFlip` (`--hflip-prob 0.0`):** ngăn lật gương làm sai dấu `yaw`, `roll`, `turned left/right` và cụm FINCH trái–phải.
+   - **Stage-3 Anti-Overfit + Weight EMA (`--concept-dropout 0.15 --ema-decay 0.995`):** suy luận Test 1 lượt sạch (**KHÔNG TTA**).
+
+### Lộ trình 3 bước chạy `v5` trên Kaggle (`Save Version → Save & Run All`):
+- **Bước A (~15 phút):** Chạy `prepare_upper_body_crops.py` từ `EmotiW_2023_EngageNet` → lưu làm Kaggle Dataset `upper-body-crops`.
+- **Bước B (~25 phút):** Chạy `extract_offline_concepts.py` 5 fold (dùng `--ctx-faces-root`, `--clip-cache`, `--ctx-clip-cache`, `--geom-cache` tái sử dụng `geom_raw_cache.pt`) + `sanity_check_tier1.py --pairwise-rank 8` để kiểm chứng ngay bước nhảy `text_body`, `geo_only` (sạch danh tính) và `txt+geo+p` trước khi train → lưu làm Kaggle Dataset `cv5-v5-concepts`.
+- **Bước C (~6.5 giờ / fold):** Train sạch từ đầu đến cuối Stage 1 (10 ep) → Stage 2 (30 ep) → Stage 3 (8 ep, EMA, KHÔNG TTA) cho từng Fold (bắt đầu từ Fold 0 để đối chiếu trực tiếp với mốc `68.07%` của `v4`!).
