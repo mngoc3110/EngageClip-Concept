@@ -515,6 +515,16 @@ def _append_eval_details(
     g_attr = exp["global_attr"].cpu().numpy()
     pi_sel = exp["pi_t_sel"].cpu().numpy()
     pair_attr_np = exp["pair_attr"].cpu().numpy() if "pair_attr" in exp else None
+    con_logits_np = (
+        out["concept_logits"].detach().float().cpu().numpy()
+        if out.get("concept_logits") is not None
+        else None
+    )
+    res_logits_np = (
+        out["residual_logits"].detach().float().cpu().numpy()
+        if out.get("residual_logits") is not None
+        else None
+    )
 
     for i in range(len(preds)):
         cid = str(clip_ids[i])
@@ -568,6 +578,16 @@ def _append_eval_details(
                         }
                     )
                 rec["top3_concept_pairs"] = pairs_out
+            if res_logits_np is not None and con_logits_np is not None:
+                c_vec = con_logits_np[i]
+                r_vec = res_logits_np[i]
+                c_mag = float(np.abs(c_vec).sum())
+                r_mag = float(np.abs(r_vec).sum())
+                denom = max(c_mag + r_mag, 1e-8)
+                rec["concept_share_pct"] = round(100.0 * c_mag / denom, 2)
+                rec["residual_share_pct"] = round(100.0 * r_mag / denom, 2)
+                rec["concept_logits"] = [round(float(x), 4) for x in c_vec]
+                rec["residual_logits"] = [round(float(x), 4) for x in r_vec]
             explanations.append(rec)
 
 
@@ -676,7 +696,7 @@ def evaluate_stage2(
         c_geo = batch["c_geo"].to(device, non_blocking=True)
         labels = batch["label"].numpy()
         with torch.amp.autocast("cuda", enabled=use_amp and device.type == "cuda"):
-            out = model(frames, frames_body=frames_body, geo_direct=c_geo, run_stage2=True)
+            out = model(frames, frames_body=frames_body, geo_direct=c_geo, run_stage2=True, use_residual=False)
         logits_np = out["logits"].detach().float().cpu().numpy()
         logits_all.append(logits_np)
         targets_all.append(labels)
@@ -775,10 +795,13 @@ def _eval_joint(
     desc: str,
     concept_names: list[str] | None = None,
     collect_details: bool = False,
+    use_residual: bool = True,
 ) -> tuple[dict[str, Any], dict[str, float], pd.DataFrame | None, list[dict[str, Any]] | None]:
-    """One deterministic pass (NO TTA): classification metrics + concept fidelity."""
+    """One deterministic pass (NO TTA): classification metrics + concept fidelity (+ optional residual audit)."""
     model.eval()
     logits_all, targets_all = [], []
+    con_logits_all: list[np.ndarray] = []
+    res_logits_all: list[np.ndarray] = []
     rows_pred: list[dict[str, Any]] = []
     explanations: list[dict[str, Any]] = []
     acc_l: dict[str, list[float]] = {
@@ -794,13 +817,16 @@ def _eval_joint(
         r_miss = batch["r_miss"].to(device, non_blocking=True)
         labels = batch["label"].numpy()
         with torch.amp.autocast("cuda", enabled=args.amp and device.type == "cuda"):
-            out = model(frames, frames_body=frames_body, geo_direct=c_geo, run_stage2=True)
+            out = model(frames, frames_body=frames_body, geo_direct=c_geo, run_stage2=True, use_residual=use_residual)
             ls = _joint_concept_losses(model, out, s_text, c_geo, pose_eye, pose_valid, r_miss, args, has_pose_aux, has_r_miss)
         for k in acc_l:
             acc_l[k].append(float(ls[k].item()))
         logits_np = out["logits"].detach().float().cpu().numpy()
         logits_all.append(logits_np)
         targets_all.append(labels)
+        if out.get("residual_logits") is not None and out.get("concept_logits") is not None:
+            con_logits_all.append(out["concept_logits"].detach().float().cpu().numpy())
+            res_logits_all.append(out["residual_logits"].detach().float().cpu().numpy())
         if collect_details:
             _append_eval_details(
                 model=model,
@@ -814,7 +840,19 @@ def _eval_joint(
                 rows_pred=rows_pred,
                 explanations=explanations,
             )
-    metrics = compute_all_metrics(np.concatenate(logits_all, axis=0), np.concatenate(targets_all, axis=0))
+    targets_cat = np.concatenate(targets_all, axis=0)
+    metrics = compute_all_metrics(np.concatenate(logits_all, axis=0), targets_cat)
+    if res_logits_all and con_logits_all:
+        con_cat = np.concatenate(con_logits_all, axis=0)
+        res_cat = np.concatenate(res_logits_all, axis=0)
+        con_m = compute_all_metrics(con_cat, targets_cat)
+        c_mag = np.abs(con_cat).sum(axis=1)
+        r_mag = np.abs(res_cat).sum(axis=1)
+        res_share = float(100.0 * np.mean(r_mag / np.maximum(c_mag + r_mag, 1e-8)))
+        metrics["concept_only_acc_pct"] = con_m["acc_pct"]
+        metrics["concept_only_f1"] = con_m["macro_f1"]
+        metrics["concept_only_qwk"] = con_m["qwk"]
+        metrics["residual_share_pct"] = round(res_share, 2)
     mean = {k: (float(np.mean(v)) if v else 0.0) for k, v in acc_l.items()}
     fidelity: dict[str, float] = {
         "cos3_txt": round(1.0 - mean["l_txt"], 4),
@@ -903,6 +941,8 @@ def _run_one(
         run_prefix += "p"
     if use_body:
         run_prefix += "_fb"
+    if args.residual_dim > 0:
+        run_prefix += f"_res{args.residual_dim}"
     run_name = f"{run_prefix}_{args.mode}_{split_tag}_s{seed}"
     done_file = run_dir / "metrics.json"
     if args.resume and done_file.is_file():
@@ -975,6 +1015,8 @@ def _run_one(
         vis_dropout=args.vis_dropout,
         concept_dropout=args.concept_dropout,
         pairwise_rank=args.pairwise_rank,
+        residual_dim=args.residual_dim,
+        res_dropout=args.res_dropout,
     )
     model = EngageCLIPConceptModel(cfg).to(device)
     if args.init_engageclip_ckpt is not None and args.init_engageclip_ckpt.is_file():
@@ -1240,7 +1282,9 @@ def _run_one(
             f"F1={stage2_test_m['macro_f1']:.4f} | QWK={stage2_test_m['qwk']:.4f} | 0<->3={stage2_test_m['extreme_jumps_0_3']}"
         )
 
-        _, fid_before_s3, _, _ = _eval_joint(model, dl_va, device, args, has_pose_aux, has_r_miss, desc=f"{run_name} | S3 Pre-Fidelity")
+        _, fid_before_s3, _, _ = _eval_joint(
+            model, dl_va, device, args, has_pose_aux, has_r_miss, desc=f"{run_name} | S3 Pre-Fidelity", use_residual=False
+        )
         print(f"[{run_name}] Stage 3 Pre-Fidelity (Val) | {_fmt_fid(fid_before_s3)}")
 
         model.set_stage(3)
@@ -1258,6 +1302,8 @@ def _run_one(
                 lr_prompts=args.lr_s3_prompts,
                 lr_proj=args.lr_s3_proj,
                 lr_motif=args.lr_s3_motif,
+                lr_res=args.lr_s3_res,
+                res_weight_decay=args.res_weight_decay,
             )
         )
         ema = ModelEMA(model, decay=args.ema_decay) if args.ema_decay > 0.0 else None
@@ -1293,6 +1339,14 @@ def _run_one(
                     )
                     ls = _joint_concept_losses(model, out, s_txt_b, c_geo_b, pose_b, pvalid_b, rmiss_b, args, has_pose_aux, has_r_miss)
                     loss = l_task + args.alpha_concept * ls["l_concept"] + args.lambda_ortho * ls["l_ort"]
+                    if model.residual_head is not None and out.get("residual_logits") is not None:
+                        l_res = args.lambda_res * model.residual_head.l2_activation_penalty(out["residual_logits"])
+                        c_logits_b = out["concept_logits"] + prior_bias
+                        l_caux = args.lambda_concept_aux * (
+                            F.cross_entropy(c_logits_b, yb, label_smoothing=args.label_smoothing)
+                            + args.lambda_emd * ordinal_emd_loss(c_logits_b, yb)
+                        )
+                        loss = loss + l_res + l_caux
                     loss_scaled = loss / max(args.grad_accum, 1)
 
                 scaler.scale(loss_scaled).backward()
@@ -1344,10 +1398,15 @@ def _run_one(
                 best=f"ep{best_s3_ep}",
             )
             ema_tag = " [EMA]" if ema is not None else ""
+            res_tag = (
+                f" | con_only={val_s3['concept_only_acc_pct']:.2f}%, res_share={val_s3['residual_share_pct']:.1f}%"
+                if "residual_share_pct" in val_s3
+                else ""
+            )
             print(
                 f"[{run_name}] Stage 3 Ep {ep:02d}/{args.stage3_epochs}{ema_tag} | "
                 f"tr={tr_tot:.4f} (task={tr_task:.4f}, con={tr_con:.4f}) | "
-                f"val_acc={val_s3['acc_pct']:.2f}% | val_f1={val_s3['macro_f1']:.4f} | val_qwk={val_s3['qwk']:.4f} | "
+                f"val_acc={val_s3['acc_pct']:.2f}% | val_f1={val_s3['macro_f1']:.4f} | val_qwk={val_s3['qwk']:.4f}{res_tag} | "
                 f"fid=({_fmt_fid(fid_s3)}) | best@{best_s3_ep}"
             )
 
@@ -1388,7 +1447,8 @@ def _run_one(
     if te_exp is not None:
         (run_dir / "test_explanations_2d.json").write_text(json.dumps(te_exp, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    trainable_params = int(stage1_trainable_params + sum(p.numel() for p in model.motif_head.parameters()))
+    res_params = sum(p.numel() for p in model.residual_head.parameters()) if model.residual_head is not None else 0
+    trainable_params = int(stage1_trainable_params + sum(p.numel() for p in model.motif_head.parameters()) + res_params)
     gates_dict = model.motif_head.all_gates()
     summary = {
         "run_name": run_name,
@@ -1400,6 +1460,8 @@ def _run_one(
         "motif_pose": use_motif_pose,
         "use_miss_cue": use_miss_cue,
         "pairwise_rank": int(args.pairwise_rank),
+        "residual_dim": int(args.residual_dim),
+        "lambda_res": float(args.lambda_res) if args.residual_dim > 0 else 0.0,
         "ema_decay": float(args.ema_decay),
         "vis_dropout": float(args.vis_dropout),
         "concept_dropout": float(args.concept_dropout),
@@ -1423,9 +1485,14 @@ def _run_one(
     }
     done_file.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
     delta_s3 = f" (ΔS3={test_m['acc_pct'] - stage2_test_m['acc_pct']:+.2f}%)" if args.stage3_epochs > 0 else ""
+    res_done = (
+        f" | con_only={test_m['concept_only_acc_pct']:.2f}%, res_share={test_m['residual_share_pct']:.1f}%"
+        if "residual_share_pct" in test_m
+        else ""
+    )
     print(
         f"[{run_name}] DONE | best@ep{best_ep} | gates=({_fmt_gates(gates_dict)}) | "
-        f"Test Acc={test_m['acc_pct']:.2f}%{delta_s3} | F1={test_m['macro_f1']:.4f} | QWK={test_m['qwk']:.4f} | 0<->3={test_m['extreme_jumps_0_3']}"
+        f"Test Acc={test_m['acc_pct']:.2f}%{delta_s3}{res_done} | F1={test_m['macro_f1']:.4f} | QWK={test_m['qwk']:.4f} | 0<->3={test_m['extreme_jumps_0_3']}"
     )
     return summary
 
@@ -1449,6 +1516,12 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--use-miss-cue", action="store_true", default=False, help="Include 6th continuous RGB-predicted [Pose] face_absent_ratio (R_miss) supervised via Soft-BCE across all windows")
     ap.add_argument("--pairwise-rank", type=int, default=0, help="V5 Sparse Low-Rank Symmetric Pairwise Factorization Machine rank in MoTIF (0=linear, 8=V5 exact pairwise)")
     ap.add_argument("--lambda-pair", type=float, default=1e-4, help="L1 sparsity penalty on pairwise factor matrices (V, U)")
+    ap.add_argument("--residual-dim", type=int, default=0, help="v5.1 Principled L2-regularized Residual CBM hidden dim (0=100% pure concepts, 64=Hybrid Residual CBM)")
+    ap.add_argument("--res-dropout", type=float, default=0.30, help="Dropout inside ResidualVisualHead")
+    ap.add_argument("--lambda-res", type=float, default=0.05, help="L2 activation energy penalty on residual logits so concepts carry primary explanation")
+    ap.add_argument("--lambda-concept-aux", type=float, default=0.30, help="Auxiliary pure-concept CE+EMD task loss weight during Stage 3 when residual is enabled")
+    ap.add_argument("--lr-s3-res", type=float, default=1e-3, help="Stage 3 learning rate for ResidualVisualHead")
+    ap.add_argument("--res-weight-decay", type=float, default=5e-2, help="Strong weight decay on ResidualVisualHead weights")
     ap.add_argument("--vis-dropout", type=float, default=0.0, help="Dropout on normalized visual window embeddings before concept projection (0.20 in V5)")
     ap.add_argument("--concept-dropout", type=float, default=0.0, help="Dropout on MoTIF non-negative concept activations z during training (0.15 in V5)")
     ap.add_argument("--ema-decay", type=float, default=0.0, help="Stage-3 Weight EMA decay (0=off, 0.995 in V5; single-pass clean eval, NO TTA)")
@@ -1531,6 +1604,7 @@ def main(argv: list[str] | None = None) -> None:
                         "motif_pose": r.get("motif_pose", False),
                         "use_miss_cue": r.get("use_miss_cue", False),
                         "pairwise_rank": r.get("pairwise_rank", 0),
+                        "residual_dim": r.get("residual_dim", 0),
                         "ema_decay": r.get("ema_decay", 0.0),
                         "stage3_epochs": r.get("stage3_epochs", 0),
                         "seed": r["seed"],
@@ -1538,6 +1612,8 @@ def main(argv: list[str] | None = None) -> None:
                         "best_epoch": r["stage2_best_epoch"] if sp.startswith("stage2_") else r["best_epoch"],
                         "trainable_params": r["trainable_params"],
                         "acc_pct": m["acc_pct"],
+                        "concept_only_acc_pct": m.get("concept_only_acc_pct", m["acc_pct"]),
+                        "residual_share_pct": m.get("residual_share_pct", 0.0),
                         "macro_f1": m["macro_f1"],
                         "uar": m["uar"],
                         "qwk": m["qwk"],

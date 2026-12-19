@@ -40,6 +40,23 @@ Dùng trực tiếp đặc trưng khái niệm chuẩn offline (CLIP `S_text` + 
 | Fold 4 | 47 | 48.38% / 0.3075 | 62.17% / 0.5589 | **63.13%** / **0.4786** / **0.6357** / **60** |
 | **Trung bình 5 Fold** | — | **52.24%** / 0.4056 | **61.90%** / 0.6011 | **60.87%** / **0.4729** / **0.6103** / 100.4 |
 
+### 1.3. 5-Fold Cross-Validation V5 (`cv5_3_1_1.csv`, `C_text=43 [30 face + 13 body]`, `C_geo=32–44` Clean FINCH `delta_roi=True`)
+
+| Fold | `C_geo` | `text_face` *(30)* (Acc / QWK) | **`text_body`** *(chỉ 13!)* (Acc / QWK) | `text_only` *(43)* (Acc / QWK) | **`geo_only` Clean** (Acc / F1 / QWK / `0↔3`) | `text+geo` (Acc / F1 / QWK / `0↔3`) | **`txt+geo+p` Pairwise** (Acc / F1 / QWK / `0↔3`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Fold 0 *(chứa `subject_117`)* | 33 | 45.12% / 0.3737 | **59.12%** / **0.6302** | 55.52% / 0.4304 | **65.03%** / 0.5136 / **0.6857** / 95 | 58.95% / 0.4635 / 0.5589 / 184 | **61.22%** / 0.4939 / **0.6490** / 120 |
+| Fold 1 *(chứa `subject_26, 72`)* | 37 | 55.60% / 0.4951 | 50.17% / 0.3836 | 55.84% / 0.4892 | **65.63%** / **0.5295** / **0.6840** / 82 | 61.37% / 0.4795 / 0.6198 / 87 | **61.75%** / **0.4997** / **0.6299** / **81** |
+| Fold 2 | 32 | 52.84% / 0.4234 | 50.92% / 0.4200 | 48.35% / 0.3272 | **61.38%** / 0.4930 / **0.6656** / 60 | 60.37% / **0.4988** / **0.6360** / **55** | 60.00% / 0.4725 / 0.6276 / 64 |
+| Fold 3 | 33 | 59.33% / 0.5833 | 56.94% / 0.4339 | 58.65% / 0.5925 | 61.36% / 0.4527 / 0.6114 / 113 | 62.56% / **0.5138** / 0.6238 / 111 | **62.64%** / 0.5069 / **0.6248** / **107** |
+| Fold 4 | 44 | 44.12% / 0.3140 | **50.85%** / **0.4646** | 49.01% / 0.3660 | **63.86%** / 0.4621 / 0.6749 / 35 | 62.12% / **0.4965** / **0.6859** / **17** | 61.88% / 0.4821 / 0.6347 / 29 |
+| **Trung bình 5 Fold V5** | — | 51.40% / 0.4379 | **53.60%** / **0.4665** | **53.47%** / **0.4411** | **63.45%** / **0.4902** / **0.6643** / **77.0** | **61.07%** / **0.4904** / **0.6249** / **90.8** | **61.50%** / **0.4910** / **0.6332** / **80.2** |
+| **So với bản cũ (V3/V4)** | gọn hơn | — | *13 body > 30 face (+2.20%!)* | **+1.23%** / **+0.036** | **+1.55%** / **+0.017** / **+0.063** *(thắng 5/5 fold!)* | +0.20% / +0.018 / +0.015 | **+0.63%** / **+0.018** / **+0.023** / **−20% lỗi 0↔3** |
+
+- **3 phát hiện đắt giá từ Kiểm định Tầng 1 V5 (5-fold):**
+  1. **FINCH sạch danh tính (`delta_roi=True`) thắng tuyệt đối 5/5 fold:** `geo_only` tăng từ `61.90%` → **`63.45%`** (`+1.55%`), **QWK nhảy vọt `+0.0632`** (`0.6011 → 0.6643`, riêng Fold 1 `+3.03%`, Fold 4 `+0.116` QWK), giảm 21% lỗi `0↔3` (`97.6 → 77.0`) dù số cụm gọn hơn hẳn (`stat=11–15` thay vì `17–26`).
+  2. **13 khái niệm Thân trên (`text_body`) đánh bại toàn bộ 30 khái niệm Khuôn mặt (`text_face`):** TB 5 fold **`53.60%` vs `51.40%`** (`+2.20%`, Val TB `57.04% vs 55.06%`, QWK `0.4665 vs 0.4379`); riêng Fold 0 nhảy **`+14.00%`** (`45.12% → 59.12%`, QWK `0.3737 → 0.6302`) và đưa ca khó `subject_117` từ `19.7%` (`23` nhảy `0↔3`) lên **`46.1%` với `0` lần nhảy `0↔3`**!
+  3. **Pairwise FM (`txt+geo+p`) vượt mọi cấu hình đa nhánh cũ:** `61.50%` / F1 `0.4910` / QWK `0.6332` / giảm **−20%** lỗi `0↔3` (`100.4 → 80.2`); đặc biệt ca khó `subject_117` tăng từ `28.9%` (`12` jumps) lên **`51.3%` (`4` jumps)**!
+
 ---
 
 ## 2. Tổng hợp các Phiên bản Mô hình Thuần RGB (`EngageCLIP-Concept`)
@@ -51,7 +68,7 @@ Dùng trực tiếp đặc trưng khái niệm chuẩn offline (CLIP `S_text` + 
 | **v3** | `cb0fa0b` | `Sequential CBM` + Mở khóa **`last4` ViT** + Nhánh phụ **`Pose_eye` Smooth-L1** (`yaw, pitch, roll, EAR, MAR`) ở Stage 1 + **`MoTIF` Branch Gates** + **`Ordinal EMD Loss`** ở Stage 2 | CV5 `3:1:1` (Fold 0–3; Fold 4 đang chạy) | 67.70M | **60.75** *(TB 4 fold: 62.71 / 61.61 / 56.83 / 61.84)* | **0.4882** | **0.6395** | 103 *(TB)* | Thuần RGB **vượt trần Offline `text+geo` cùng 4 fold** (`60.75%` vs `60.31%`, QWK `0.6395` vs `0.6040`). Tuy nhiên bị khóa ở trần ~61–62% do nhánh Visual chưa từng học từ nhãn `y`. |
 | **v4** | `7ad2e3b` | **`Joint CBM` (Stage 3, 1-view, `α=0.5`, 8 ep)** + Đưa trực tiếp **5 khái niệm `[Pose]` liên tục** vào `MoTIF` (`--motif-pose`), nạp `stage1_best.pt` từ `v3` | CV5 Fold 0 (`s42`, `best@ep5`) | 67.70M | **68.07** *(S2: 64.51; +5.36% vs v3!)* | **0.5969** *(+0.120!)* | **0.8000** *(+0.147!)* | **27** *(-82% lỗi!)* | **ĐỘT PHÁ LỚN:** Nhảy vọt toàn diện trên mọi chỉ số (`UAR=0.5836, MAE=0.4969, ECE=0.0641`), giữ độ trung thực khái niệm gần như nguyên vẹn (`cos3_txt` Val `0.5338→0.5141`, Test `0.5395`)! |
 | **v4.1** | `7ad2e3b` | **`Joint CBM` 2-view an toàn (`v4.1-safe`):** bật **`--dual-train-views`** (2 view/clip giống EngageCLIP) + `8 ep` Stage 3 + `α=0.5` + `lr_s3_vision=5e-6` + `--motif-pose` | CV5 `3:1:1` *(Fold 2 & 3 xong)* | 67.70M | **65.74** *(F2: 66.28 / F3: 65.19; +6.4% vs v3)* | **0.5735** *(F2: 0.598 / F3: 0.549)* | **0.7458** *(F2: 0.778 / F3: 0.714)* | **31.5** *(F2: 7 / F3: 56)* | Tăng mạnh và nhất quán trên cả 2 fold (+9.45% ở F2, +3.35% ở F3), giữ độ trung thực khái niệm chặt (`cos3_txt` lệch `0.013–0.035`). Tính gộp 3 fold Joint (`F0, F2, F3`): TB **66.51% Acc / 0.581 F1 / 0.764 QWK / 30 lỗi 0↔3** (+6.05% Acc so với `v3`). |
-| **v5** | *mới nhất* | **End-to-End Dual-Stream Face + Upper-Body (100% thuần khái niệm, KHÔNG TTA):** (1) Khung thân trên vuông toàn chiều cao đồng bộ 2-view (`prepare_upper_body_crops.py`) mở khóa 13 khái niệm `upper_body`; (2) **Shared-ViT Body Stream** (`body_temporal_head` 2 tầng, tái sử dụng `ViT-B/32` dùng chung); (3) **FINCH sạch danh tính** (`--clip-delta-roi`); (4) Cờ `[Pose] face_absent_ratio` (`R_miss` thuần RGB); (5) **MoTIF Pairwise Factorization Machine thưa (`R=8`)** phân rã giải thích cặp chính xác 100%; (6) Tắt `RandomHorizontalFlip` (sửa lỗi đảo dấu `yaw`/`roll`/FINCH trái–phải) + `vis_dropout=0.20`, `concept_dropout=0.15` + **Stage-3 Weight EMA (`0.995`)** | CV5 `3:1:1` *(sẵn sàng train sạch S1→S2→S3 trên Kaggle)* | ~74.0M | *đang chuẩn bị chạy* | — | — | — | Đã vượt toàn bộ kiểm định toán học (tính chính xác cặp FM `5.96e-08`, đồng nhất tổng đóng góp 100%, độc lập batch, kiểm tra gradient, E2E smoke test & tương thích ngược `v1–v4`). |
+| **v5** | `57bc036` | **End-to-End Dual-Stream Face + Upper-Body (100% thuần khái niệm, KHÔNG TTA):** (1) Khung thân trên vuông toàn chiều cao 2-view (`prepare_upper_body_crops.py`, 13 khái niệm `upper_body`); (2) **Shared-ViT Body Stream** (`body_temporal_head` 2 tầng); (3) **FINCH sạch danh tính** (`--clip-delta-roi`); (4) Cờ `[Pose] face_absent_ratio` (`R_miss` thuần RGB); (5) **MoTIF Pairwise FM thưa (`R=8`)** phân rã cặp chính xác 100%; (6) Tắt `hflip` (`0.0`) + `vis_dropout=0.20, concept_dropout=0.15` + **Stage-3 Weight EMA (`0.995`)** | CV5 Fold 0 (`s42`, `best@ep5`) | ~74.0M | **68.32** *(S2: **65.84**; +0.25% vs v4, +5.61% vs v3)* | **0.6044** *(**lần đầu >0.60!**)* | **0.8018** *(**>0.80!**)* | **27** *(S2: 39)* | **KỶ LỤC MỚI TRÊN MỌI CHỈ SỐ!** Vượt `v4` ở cả Acc (`68.32%`), Macro-F1 (`0.6044`), QWK (`0.8018`); đặc biệt Stage 2 chưa Joint đã đạt `65.84% / F1 0.573 / QWK 0.769 / 0↔3=39`, và độ trung thực khái niệm sau Stage 3 vượt trội `v4` (`cos3_geo 0.3153 vs 0.2481`, `pose 0.1014 vs 0.2147`, `body 0.5288`, `miss 0.0494`, gates `txt:0.99, body:1.01, geo:0.96, pose:1.42`). |
 
 ---
 
@@ -127,5 +144,20 @@ Phiên bản `v5` giải quyết đồng thời cả **6 nút thắt gốc rễ*
    - Cho phép mô hình học luật tổ hợp AND/XOR (`cúi đầu + viết bài` vs `cúi đầu + nhắm mắt` vs `cúi đầu + cầm điện thoại`) và phân rã chính xác 100% ra `top3_concept_pairs` trong `test_explanations_2d.json` (tổng bias + đóng góp đơn + đóng góp cặp bằng chính xác logit có trọng số, sai số `< 1e-5`, **0% hộp đen**).
 6. **Chống Overfitting Stage 3 & Weight EMA (`--vis-dropout 0.20 --concept-dropout 0.15 --ema-decay 0.995`):**
    - Giảm tốc độ học Stage 3 êm hơn (`lr_s3_temporal=4e-5`, `lr_s3_prompts=1e-4`, `lr_s3_proj=5e-4`, `lr_s3_motif=1.5e-3`, `α=0.35`) kèm `ModelEMA` trên các tham số khả huấn giúp đường cong Val ổn định, suy luận Test 1 lượt sạch (**KHÔNG TTA**).
+
+### 5.1. Kết quả kiểm chứng `v5` trên CV5 Fold 0 (`s42`, `2-view`, `α=0.35`, `EMA=0.995`, `best@ep5`, KHÔNG TTA)
+
+| Giai đoạn (cùng CV5 Fold 0) | Gates `(txt, body, geo, pose)` | Val Acc (%) | **Test Acc (%)** | **Test F1** | **Test QWK** | Lỗi `0↔3` | Concept Fidelity Val `(cos3_txt / face / body / cos3_geo / pose / miss)` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| `v3` (`Sequential CBM`, face-only) | `(0.95, —, 1.13, —)` | 63.64 | 62.71 | 0.4772 | 0.6531 | 150 | `0.5338 / — / — / 0.2666 / 0.1987 / —` |
+| `v4` Stage 2 Baseline *(+5 `[Pose]`)* | `(1.23, —, 1.04, 0.87)` | 64.16 | 64.51 | 0.5195 | 0.6808 | 114 | `0.5338 / — / — / 0.2666 / 0.1987 / —` |
+| **`v5` Stage 2 Baseline** *(Dual + Clean FINCH + Pairwise)* | `(0.99, 1.05, 0.97, 1.39)` | 63.12 | **65.84** *(+1.33%)* | **0.5730** *(+0.054)* | **0.7693** *(+0.089)* | **39** *(-66%)* | `0.5404 / 0.5233 / 0.5798 / 0.3417 / 0.0809 / 0.0487` |
+| `v4` Stage 3 Joint CBM (`best@ep5`) | `(1.19, —, 1.01, 0.84)` | **68.79** | 68.07 | 0.5969 | 0.8000 | **27** | `0.5141 / — / — / 0.2481 / 0.2147 / —` |
+| **`v5` Stage 3 Joint CBM (`best@ep5`)** | **`(0.99, 1.01, 0.96, 1.42)`** | 65.67 | **68.32** *(**kỷ lục mới!**)* | **0.6044** *(**> 0.60!**)* | **0.8018** *(**> 0.80!**)* | **27** | `0.4949 / 0.4803 / 0.5288 / 0.3153 / 0.1014 / 0.0494` |
+
+- **Nhận xét cốt lõi:**
+  - `v5` lập kỷ lục mới của toàn bộ dự án trên **mọi chỉ số** (**`68.32%` Acc**, lần đầu vượt **`0.60` Macro-F1 (`0.6044`)**, vượt **`0.80` QWK (`0.8018`)**, giữ nguyên mức thấp kỷ lục **`27` lỗi `0↔3`**), đồng thời độ trung thực khái niệm **sau Stage 3** vượt xa `v4` (`cos3_geo 0.3153 vs 0.2481`, `pose 0.1014 vs 0.2147`, `body 0.5288`, `miss 0.0494`).
+  - Tuy nhiên, cả `v4` (`68.07%`) lẫn `v5` (`68.32%`) đều hội tụ quanh **`~68.3%`** trên Fold 0 (fold khó nhất chứa `subject_117`), cho thấy khoảng cách `~2%` tới trần hộp đen `EngageCLIP` là **trần bất toàn khái niệm (*Concept Incompleteness Gap*)** của CBM thuần 100% trên `ViT-B/32`.
+
 
 

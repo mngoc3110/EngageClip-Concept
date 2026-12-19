@@ -461,6 +461,53 @@ class MoTIFTemporalHead(nn.Module):
         return res
 
 
+class ResidualVisualHead(nn.Module):
+    """Compact, strongly L2-regularized Residual Head (PCBM-h / Residual CBM) over visual embeddings.
+
+    Starts near-zero at Stage 3 init so predictions remain anchored on the interpretable Concept Bottleneck,
+    using the residual stream strictly to capture irreducible micro-visual cues beyond the concept vocabulary.
+    """
+
+    def __init__(
+        self,
+        in_dim: int,
+        hidden_dim: int = 64,
+        num_classes: int = 4,
+        dropout: float = 0.30,
+    ) -> None:
+        super().__init__()
+        self.in_dim = int(in_dim)
+        self.hidden_dim = int(hidden_dim)
+        self.num_classes = int(num_classes)
+        self.proj = nn.Linear(self.in_dim, self.hidden_dim)
+        self.norm = nn.LayerNorm(self.hidden_dim)
+        self.drop = nn.Dropout(float(dropout)) if dropout > 0.0 else nn.Identity()
+        self.attn = nn.Linear(self.hidden_dim, 1)
+        self.out = nn.Linear(self.hidden_dim, self.num_classes, bias=False)
+        # Near-zero init so Stage 3 begins cleanly at the pure-concept Stage 2 operating point
+        nn.init.normal_(self.out.weight, mean=0.0, std=1e-3)
+
+    def forward(self, x_vis: torch.Tensor, x_body: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
+        xf = F.normalize(x_vis.float(), dim=-1, eps=1e-6)
+        if x_body is not None:
+            xb = F.normalize(x_body.float(), dim=-1, eps=1e-6)
+            h_in = torch.cat([xf, xb], dim=-1)
+        else:
+            h_in = xf
+        h = self.drop(F.gelu(self.norm(self.proj(h_in))))  # (B, T_w, R)
+        w_t = torch.softmax(self.attn(h), dim=1)           # (B, T_w, 1)
+        h_pool = (h * w_t).sum(dim=1)                      # (B, R)
+        res_logits = self.out(h_pool)                      # (B, num_classes)
+        return {
+            "residual_logits": res_logits,
+            "residual_attn": w_t.squeeze(-1),
+        }
+
+    def l2_activation_penalty(self, residual_logits: torch.Tensor) -> torch.Tensor:
+        """Mean squared L2 norm of residual logits to keep explanation anchored in concepts."""
+        return residual_logits.float().pow(2).mean()
+
+
 @dataclass
 class EngageCLIPConceptConfig:
     visual: EngageCLIPVisualConfig
@@ -477,6 +524,8 @@ class EngageCLIPConceptConfig:
     vis_dropout: float = 0.0
     concept_dropout: float = 0.0
     pairwise_rank: int = 0
+    residual_dim: int = 0         # >0 enables principled L2-regularized Residual CBM head (v5.1)
+    res_dropout: float = 0.30
 
 
 class EngageCLIPConceptModel(nn.Module):
@@ -524,6 +573,18 @@ class EngageCLIPConceptModel(nn.Module):
             concept_dropout=cfg.concept_dropout,
             pairwise_rank=cfg.pairwise_rank,
         )
+        self.residual_dim = int(cfg.residual_dim)
+        res_in_dim = self.visual_branch.embed_dim * (2 if self.use_body else 1)
+        self.residual_head: ResidualVisualHead | None = (
+            ResidualVisualHead(
+                in_dim=res_in_dim,
+                hidden_dim=self.residual_dim,
+                num_classes=cfg.num_classes,
+                dropout=cfg.res_dropout,
+            )
+            if self.residual_dim > 0
+            else None
+        )
 
     def _assemble_concept_sequence(
         self,
@@ -564,6 +625,7 @@ class EngageCLIPConceptModel(nn.Module):
         frames_body: torch.Tensor | None = None,
         geo_direct: torch.Tensor | None = None,
         run_stage2: bool = True,
+        use_residual: bool = True,
     ) -> dict[str, Any]:
         x_vis = self.visual_branch.encode_video_windows(frames, num_windows=self.cfg.visual.num_windows)
         if self.use_body and frames_body is not None:
@@ -588,16 +650,27 @@ class EngageCLIPConceptModel(nn.Module):
             m_out = self.motif_head(c_seq)
             out.update(m_out)
             out["concept_seq"] = c_seq
+            out["concept_logits"] = m_out["logits"]
+            if self.residual_head is not None and use_residual:
+                r_out = self.residual_head(x_vis, x_body=x_body)
+                out["residual_logits"] = r_out["residual_logits"]
+                out["residual_attn"] = r_out["residual_attn"]
+                out["logits"] = m_out["logits"] + r_out["residual_logits"]
+            else:
+                out["residual_logits"] = None
         return out
 
     def set_stage(self, stage: int) -> None:
-        """Toggle trainable params: Stage 1 (Visual+Bottleneck), Stage 2 (MoTIF only), Stage 3 (Joint: all)."""
+        """Toggle trainable params: Stage 1 (Visual+Bottleneck), Stage 2 (MoTIF only), Stage 3 (Joint + optional Residual)."""
         if stage == 3:
             self.visual_branch.apply_vit_freeze_policy()
             for p in self.bottleneck.parameters():
                 p.requires_grad = True
             for p in self.motif_head.parameters():
                 p.requires_grad = True
+            if self.residual_head is not None:
+                for p in self.residual_head.parameters():
+                    p.requires_grad = True
             return
         if stage == 1:
             self.visual_branch.apply_vit_freeze_policy()
@@ -605,6 +678,9 @@ class EngageCLIPConceptModel(nn.Module):
                 p.requires_grad = True
             for p in self.motif_head.parameters():
                 p.requires_grad = False
+            if self.residual_head is not None:
+                for p in self.residual_head.parameters():
+                    p.requires_grad = False
         elif stage == 2:
             for p in self.visual_branch.parameters():
                 p.requires_grad = False
@@ -612,6 +688,9 @@ class EngageCLIPConceptModel(nn.Module):
                 p.requires_grad = False
             for p in self.motif_head.parameters():
                 p.requires_grad = True
+            if self.residual_head is not None:
+                for p in self.residual_head.parameters():
+                    p.requires_grad = False
         else:
             raise ValueError(f"stage must be 1, 2 or 3, got {stage}")
 
@@ -650,13 +729,28 @@ class EngageCLIPConceptModel(nn.Module):
         lr_prompts: float = 1e-4,
         lr_proj: float = 5e-4,
         lr_motif: float = 1.5e-3,
+        lr_res: float = 1e-3,
         weight_decay: float = 1e-2,
+        res_weight_decay: float = 5e-2,
     ) -> list[dict[str, Any]]:
-        """Joint CBM fine-tuning groups (Visual + Bottleneck + MoTIF) with gentle learning rates."""
+        """Joint CBM fine-tuning groups (Visual + Bottleneck + MoTIF + optional Residual) with gentle learning rates."""
         groups = self.get_stage1_param_groups(
             lr_vision=lr_vision, lr_temporal=lr_temporal, lr_prompts=lr_prompts, lr_proj=lr_proj, weight_decay=weight_decay
         )
         groups.extend(self.get_stage2_param_groups(lr_motif=lr_motif))
+        if self.residual_head is not None:
+            res_wd = [
+                p for n, p in self.residual_head.named_parameters()
+                if p.requires_grad and "bias" not in n and "norm" not in n
+            ]
+            res_nowd = [
+                p for n, p in self.residual_head.named_parameters()
+                if p.requires_grad and ("bias" in n or "norm" in n)
+            ]
+            if res_wd:
+                groups.append({"params": res_wd, "lr": lr_res, "base_lr": lr_res, "weight_decay": res_weight_decay, "group": "res_wd"})
+            if res_nowd:
+                groups.append({"params": res_nowd, "lr": lr_res, "base_lr": lr_res, "weight_decay": 0.0, "group": "res_nowd"})
         return groups
 
     def get_stage2_param_groups(self, lr_motif: float = 5e-3, weight_decay: float = 1e-4) -> list[dict[str, Any]]:
