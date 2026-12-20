@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+import gc
 import json
 import math
 import os
@@ -1504,6 +1505,11 @@ def _run_one(
         f"[{run_name}] DONE | best@ep{best_ep} | gates=({_fmt_gates(gates_dict)}) | "
         f"Test Acc={test_m['acc_pct']:.2f}%{delta_s3}{res_done} | F1={test_m['macro_f1']:.4f} | QWK={test_m['qwk']:.4f} | 0<->3={test_m['extreme_jumps_0_3']}"
     )
+    # Release DataLoader persistent workers, model & CUDA cache cleanly between folds
+    del dl_tr, dl_tr_eval, dl_va, dl_te, model
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     return summary
 
 
