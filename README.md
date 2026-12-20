@@ -5,7 +5,7 @@ Kiến trúc **Cổ chai Khái niệm Hai Luồng Giải thích Nội tại (Dua
 - **Đối chiếu 1-v-1 với EngageCLIP:** Giữ nguyên nhánh thị giác của EngageCLIP (`CLIP ViT-B/32 + CTA/IIA + VPLM + MIT`), mở rộng thêm **Luồng Thân trên + Bàn học dùng chung trọng số `ViT-B/32`**, thay toàn bộ đầu phân loại hộp đen bằng **Tầng 1 (Cổ chai Khái niệm Tách bạch)** và **Tầng 2 (`MoTIF` Thời gian + Tương tác Cặp Chính xác `Pairwise FM`)**.
 - **100% thuần RGB lúc Test (không chạy MediaPipe), 100% giải thích nội tại (không nhánh ẩn hộp đen ở bản V5 chuẩn), suy luận 1 lượt sạch (KHÔNG TTA).**
 
-![Sơ đồ kiến trúc EngageCLIP-Concept V5](docs/engageclip_concept_v5_architecture.png)
+![Sơ đồ kiến trúc EngageCLIP-Concept V5](docs/engageclip_concept_v5_archify.png)
 
 ---
 
@@ -74,8 +74,8 @@ engageclip-concept/
 ├── docs/
 │   ├── EXPERIMENTS_LOG.md                    # Nhật ký tổng hợp toàn bộ phiên bản v1 → v5 & kết quả báo cáo
 │   ├── HANDOFF_SESSION_STATE.md              # Tài liệu phân tích nguyên nhân gốc & trạng thái phiên
-│   ├── engageclip_concept_v5_architecture.png  # Sơ đồ kiến trúc V5 (PNG độ phân giải cao)
-│   ├── engageclip_concept_v5_architecture.svg  # Sơ đồ kiến trúc V5 (Vector SVG)
+│   ├── engageclip_concept_v5_archify.png     # Sơ đồ kiến trúc V5 vẽ bằng Archify (PNG 2x)
+│   ├── engageclip_concept_v5_archify.svg     # Sơ đồ kiến trúc V5 vẽ bằng Archify (Vector SVG)
 │   └── engageclip_concept_block_archify.{png,svg}  # Sơ đồ kiến trúc v1 (lưu lịch sử)
 ├── scripts/
 │   ├── prepare_upper_body_crops.py           # Trích crop vuông thân trên + bàn học 2-view đồng bộ (224×224)
