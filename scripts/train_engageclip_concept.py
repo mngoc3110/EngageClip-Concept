@@ -992,10 +992,20 @@ def _run_one(
         faces_dir, is_train=False, existing_ids=existing_ids, ctx_faces_dir=ctx_faces_dir, ctx_existing_ids=ctx_existing_ids,
     )
 
-    dl_tr = DataLoader(ds_tr, batch_size=args.batch_size, shuffle=True, num_workers=args.num_workers, pin_memory=(device.type == "cuda"), drop_last=False)
-    dl_tr_eval = DataLoader(ds_tr_eval, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, pin_memory=(device.type == "cuda"))
-    dl_va = DataLoader(ds_va, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, pin_memory=(device.type == "cuda"))
-    dl_te = DataLoader(ds_te, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, pin_memory=(device.type == "cuda"))
+    # Use persistent workers only on dl_tr (fork once per fold) and num_workers=0 on eval loaders
+    # to avoid Python 3.13 + PyTorch nested-fork `_MultiProcessingDataLoaderIter.__del__` AssertionErrors & RAM leaks.
+    dl_tr = DataLoader(
+        ds_tr,
+        batch_size=args.batch_size,
+        shuffle=True,
+        num_workers=args.num_workers,
+        persistent_workers=(args.num_workers > 0),
+        pin_memory=(device.type == "cuda"),
+        drop_last=False,
+    )
+    dl_tr_eval = DataLoader(ds_tr_eval, batch_size=args.batch_size, shuffle=False, num_workers=0, pin_memory=(device.type == "cuda"))
+    dl_va = DataLoader(ds_va, batch_size=args.batch_size, shuffle=False, num_workers=0, pin_memory=(device.type == "cuda"))
+    dl_te = DataLoader(ds_te, batch_size=args.batch_size, shuffle=False, num_workers=0, pin_memory=(device.type == "cuda"))
 
     set_seed(seed)
     vis_cfg = EngageCLIPVisualConfig(
