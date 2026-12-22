@@ -23,7 +23,18 @@ Kiến trúc **Cổ chai Khái niệm Hai Luồng Giải thích Nội tại (Dua
 | **`v3`** | Sequential CBM + `last4` + `Pose_eye` aux + EMD Loss | CV5 *(TB F0–F3)* | 60.75 | 0.4882 | 0.6395 | 103 |
 | **`v4`** | Joint CBM Stage 3 + 5 `[Pose]` liên tục vào MoTIF | CV5 Fold 0 | 68.07 | 0.5969 | 0.8000 | 27 |
 | **`v4.1`** | Joint CBM `2-view` *(TB 3 fold F0, F2, F3)* | CV5 *(3 fold)* | 66.51 | 0.5813 | 0.7638 | 30.0 |
-| **`v5` (Mới nhất)** | **Dual-Stream Mặt + Thân trên + FINCH sạch (`ΔROI`) + `R_miss` + MoTIF Pairwise (`R=8`) + tắt `hflip` + Stage-3 EMA** | **CV5 Fold 0** *(F1–F4 đang chạy)* | **68.32** *(S2: 65.84)* | **0.6044** | **0.8018** | **27** *(S2: 39)* |
+| **`v5` (Chính thức — 5 Fold)** | **Dual-Stream Mặt + Thân trên + FINCH sạch (`ΔROI`) + `R_miss` + MoTIF Pairwise (`R=8`) + tắt `hflip` + Stage-3 EMA** | **CV5 `3:1:1` (Đủ 5/5 Fold)** | **66.06 ± 2.02** *(Val: 67.88 ± 2.64; Đỉnh: **68.32**)* | **0.5854 ± 0.0285** | **0.7578 ± 0.0283** | **26.4 ± 18.8** *(**−74% lỗi**)* |
+
+#### Chi tiết từng Fold của `EngageCLIP-Concept V5` (100% thuần khái niệm, thuần RGB lúc Test, KHÔNG TTA)
+
+| Fold | Val Acc (%) | **Test Acc (%)** | **Macro-F1** | **UAR** | **QWK** | **MAE** | **ECE** | **Lỗi `0↔3`** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Fold 0 (`s42`) | 65.67 | **68.32** | 0.6044 | 0.5932 | **0.8018** | 0.4997 | 0.0590 | 27 |
+| Fold 1 (`s43`) | 66.42 | 64.11 | 0.5446 | 0.5274 | 0.7309 | 0.5255 | 0.0894 | 55 |
+| Fold 2 (`s44`) | 68.26 | 64.77 | 0.5784 | 0.5757 | 0.7610 | 0.5130 | **0.0452** | 11 |
+| Fold 3 (`s45`) | 66.76 | **68.18** | **0.6194** | **0.6110** | 0.7606 | **0.4779** | 0.0755 | 31 |
+| Fold 4 (`s46`) | **72.30** | 64.93 | 0.5805 | 0.5638 | 0.7346 | 0.5096 | 0.0690 | **8** |
+| **Trung bình 5 Fold (Mean ± Std)** | **67.88 ± 2.64** | **66.06 ± 2.02** | **0.5854 ± 0.0285** | **0.5742 ± 0.0317** | **0.7578 ± 0.0283** | **0.5051 ± 0.0178** | **0.0676 ± 0.0167** | **26.4 ± 18.8** |
 
 ### 1.2. Chứng cứ định lượng Tầng 1 Ngoại tuyến trên đủ 5 Fold CV5 (`V5` vs `V3/V4`)
 
